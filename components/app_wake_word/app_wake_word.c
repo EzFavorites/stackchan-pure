@@ -81,7 +81,6 @@ typedef struct {
     wake_framer_t framer;
     int16_t ring_buf[WAKE_RING_FRAMES * WAKE_FRAME_SAMPLES];
     wake_ring_t ring;
-    portMUX_TYPE ring_lock;
     bool running;
     bool detected;
     uint32_t next_fire_ms;
@@ -91,9 +90,13 @@ typedef struct {
     uint64_t detect_us;
 } wake_state_t;
 
-static wake_state_t s_wake EXT_RAM_BSS_ATTR = {
-    .ring_lock = portMUX_INITIALIZER_UNLOCKED,
-};
+static wake_state_t s_wake EXT_RAM_BSS_ATTR = {0};
+/* Spinlock for the mic ring. It must live in internal DRAM — an
+ * EXT_RAM_BSS_ATTR struct that embeds a portMUX_TYPE puts the spinlock in
+ * PSRAM, and entering the critical section there trips the interrupt WDT
+ * (spinlock_acquire spins on an external-bus read). Keep it file-scope in
+ * normal .bss and out of s_wake. */
+static portMUX_TYPE s_ring_lock = portMUX_INITIALIZER_UNLOCKED;
 static TaskHandle_t s_task;
 
 static uint32_t now_ms(void)
@@ -112,16 +115,16 @@ static void on_frame(const int16_t *samples, size_t count, void *ctx)
      * framer resets, so pre/post-gate audio is never stitched. */
     if (app_audio_tx_gate_active() || app_avatar_is_sleeping()) {
         w->gated++;
-        taskENTER_CRITICAL(&w->ring_lock);
+        taskENTER_CRITICAL(&s_ring_lock);
         w->ring.len = 0;
-        taskEXIT_CRITICAL(&w->ring_lock);
+        taskEXIT_CRITICAL(&s_ring_lock);
         wake_framer_reset(&w->framer);
         return;
     }
 
-    taskENTER_CRITICAL(&w->ring_lock);
+    taskENTER_CRITICAL(&s_ring_lock);
     wake_ring_push(&w->ring, samples, count);
-    taskEXIT_CRITICAL(&w->ring_lock);
+    taskEXIT_CRITICAL(&s_ring_lock);
 }
 
 static void on_chunk(int16_t *chunk, void *ctx)
@@ -141,14 +144,20 @@ static void on_chunk(int16_t *chunk, void *ctx)
 
 static void drain_ring(wake_state_t *w)
 {
-    int16_t scratch[WAKE_RING_FRAMES * WAKE_FRAME_SAMPLES];
-    /* Copy the oldest buffered samples out from under the producer's
-     * critical section, then feed the framer (which runs WakeNet detect). */
-    taskENTER_CRITICAL(&w->ring_lock);
-    size_t n = wake_ring_drain(&w->ring, scratch, sizeof(scratch) / sizeof(int16_t));
-    taskEXIT_CRITICAL(&w->ring_lock);
-    if (n == 0) return;
-    wake_framer_push(&w->framer, scratch, n, on_chunk, w);
+    /* One 512-sample chunk (32 ms) of scratch, not the whole ring: the
+     * wake task stack is 4096 B and a 2560-sample scratch (5 KiB) would
+     * overflow it. The ring holds at most WAKE_RING_FRAMES (8) frames, so
+     * at most 5120 samples; loop here instead of one big buffer, draining
+     * under the lock in ≤512-sample slices. */
+    int16_t scratch[WAKE_CHUNK_SAMPLES];
+    for (;;) {
+        taskENTER_CRITICAL(&s_ring_lock);
+        size_t n = wake_ring_drain(&w->ring, scratch,
+                                   sizeof(scratch) / sizeof(int16_t));
+        taskEXIT_CRITICAL(&s_ring_lock);
+        if (n == 0) return;
+        wake_framer_push(&w->framer, scratch, n, on_chunk, w);
+    }
 }
 
 static void wake_task(void *arg)
