@@ -693,6 +693,28 @@ provisioning commit（2026-12-24，主机端构建验证完成，待设备验证
   `servo_power.enabled=false` 且舵机无动作/无噪声；切回 enabled=true 时
   power on + torque on + 动作正常。
 
+### 6.2v 显示竞态二次修复（残留 sem token）+ 硬件 trace 开关（2026-12-24，构建 + 主机测试验证完成）
+
+- **显示偶发线条错位（二次）**：`bsp_display_blit` 的 `s_tx_inflight`
+  条件等待在 ISR 先于检查完成时被跳过，留下残留 semaphore token，下一
+  band 过早消费并覆盖在途 DMA（偶发 8 行错位）。**修复**：删除
+  `s_tx_inflight`，每个 band 无条件等 `xSemaphoreTake`（一次
+  draw_bitmap → 一次 color-trans-done）；入口与错误/超时路径
+  `drain_tx_done()` 清残留；`trans_queue_depth` 10→2。
+  提交 `bcc477f`。
+- **硬件 trace 开关**：新增 `components/app_trace`（`hw_trace.h`：
+  `HW_LOGI/HW_LOGW`），编译门 `CONFIG_STACKCHAN_HW_TRACE`（默认 y），
+  运行期开关默认 ON（`CONFIG_STACKCHAN_HW_TRACE_DEFAULT`），console
+  `hwlog on|off|status`；每行 `[hw]<tag>` 前缀、单 `hw` ESP_LOG tag。
+  覆盖 bsp_servo（init/torque/set_pose/read_pose，1–10 Hz 限速）、
+  bsp_py32（init/servo power on-off/LED 5 Hz）。提交 `d81e794`。
+- 构建：`./build.sh build` 通过（`0x247a20`，app 分区余 54%），
+  0 新增警告。主机测试全绿（face 102 / tracker 105 / desktop 101 /
+  permission 34 / render 14 / queue_item 3 / blufi / wake_framer /
+  audio_queue / esp_now / camera_frame）。
+- 待设备：重烧后核对表情无错位、`hwlog status` 可查、servo/power/LED
+  trace 行可见且可 `hwlog off` 静音。
+
 ### 6.3 仍待实现
 
 - **P3d 视觉**：剩余为桌面 permission/render 的设备端观察（6.2r 待设备）
