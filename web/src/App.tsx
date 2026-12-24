@@ -11,6 +11,7 @@ import { Listen } from "./components/Listen";
 import { Mood } from "./components/Mood";
 import { FaceGeometry } from "./components/FaceGeometry";
 import { Palette } from "./components/Palette";
+import { Display } from "./components/Display";
 import { BehaviorFlags } from "./components/BehaviorFlags";
 import { Gestures } from "./components/Gestures";
 import { LookAt } from "./components/LookAt";
@@ -194,6 +195,7 @@ export function App() {
                 <Mood />
                 <FaceGeometry />
                 <Palette />
+                <Display />
                 <BehaviorFlags />
               </Match>
               <Match when={section() === "motion"}>

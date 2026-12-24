@@ -111,6 +111,11 @@ export type Behavior = {
   hourly_chime_enabled: boolean;
   battery_icon_enabled: boolean;
   toast_overlay_enabled: boolean;
+  led_enabled: boolean;
+  led_brightness: number;
+  lcd_enabled: boolean;
+  lcd_backlight: number;
+  camera_follow_enabled: boolean;
   servo_enabled: boolean;
   auto_torque_release_ms: number;
   audio_debug_udp_target: string;
