@@ -75,6 +75,11 @@ static cJSON *json_render(const app_settings_t *c, bool redact)
     cJSON_AddBoolToObject(behavior, "hourly_chime_enabled", c->hourly_chime_enabled);
     cJSON_AddBoolToObject(behavior, "battery_icon_enabled", c->battery_icon_enabled);
     cJSON_AddBoolToObject(behavior, "toast_overlay_enabled", c->toast_overlay_enabled);
+    cJSON_AddBoolToObject(behavior, "led_enabled", c->led_enabled);
+    cJSON_AddNumberToObject(behavior, "led_brightness", c->led_brightness);
+    cJSON_AddBoolToObject(behavior, "lcd_enabled", c->lcd_enabled);
+    cJSON_AddNumberToObject(behavior, "lcd_backlight", c->lcd_backlight);
+    cJSON_AddBoolToObject(behavior, "camera_follow_enabled", c->camera_follow_enabled);
     cJSON_AddBoolToObject(behavior, "servo_enabled", c->servo_enabled);
     cJSON_AddNumberToObject(behavior, "auto_torque_release_ms", c->auto_torque_release_ms);
     cJSON_AddStringToObject(behavior, "audio_debug_udp_target", c->audio_debug_udp_target);
@@ -234,7 +239,16 @@ static bool merge_put(cJSON *body, const app_settings_t *cur, app_settings_t *ou
         opt_bool(behavior, "hourly_chime_enabled", &out->hourly_chime_enabled);
         opt_bool(behavior, "battery_icon_enabled", &out->battery_icon_enabled);
         opt_bool(behavior, "toast_overlay_enabled", &out->toast_overlay_enabled);
+        opt_bool(behavior, "led_enabled", &out->led_enabled);
+        opt_int(behavior, "led_brightness", &out->led_brightness);
+        opt_bool(behavior, "lcd_enabled", &out->lcd_enabled);
+        opt_int(behavior, "lcd_backlight", &out->lcd_backlight);
+        opt_bool(behavior, "camera_follow_enabled", &out->camera_follow_enabled);
         opt_bool(behavior, "servo_enabled", &out->servo_enabled);
+        if (out->led_brightness < 0) out->led_brightness = 0;
+        if (out->led_brightness > 100) out->led_brightness = 100;
+        if (out->lcd_backlight < 0) out->lcd_backlight = 0;
+        if (out->lcd_backlight > 100) out->lcd_backlight = 100;
         opt_u32(behavior, "auto_torque_release_ms", &out->auto_torque_release_ms);
         opt_str(behavior, "audio_debug_udp_target", out->audio_debug_udp_target, sizeof(out->audio_debug_udp_target));
         opt_str(behavior, "agent_sidecar_url", out->agent_sidecar_url, sizeof(out->agent_sidecar_url));
@@ -341,18 +355,35 @@ char *app_settings_render_json(bool redact)
     return out;
 }
 
-/* Compare two configs while ignoring the live-applied audio fields.
- * Operates in place on the global cache and the heap-allocated candidate
- * so no 1.4 KiB config copies land on the httpd task stack. */
+/* Compare two configs while ignoring the live-applied fields (audio and the
+ * LED / LCD / camera-follow controls, all re-applied by
+ * app_core_apply_settings). Operates in place on the global cache and the
+ * heap-allocated candidate so no 1.4 KiB config copies land on the httpd
+ * task stack. */
 static bool non_audio_differs(app_settings_t *a, app_settings_t *b)
 {
     int va = a->volume_pct, vb = b->volume_pct;
     bool ma = a->muted, mb = b->muted;
+    int lab = a->led_brightness, lbb = b->led_brightness;
+    int lac = a->lcd_backlight, lbc = b->lcd_backlight;
+    bool ale = a->led_enabled, ble = b->led_enabled;
+    bool alc = a->lcd_enabled, blc = b->lcd_enabled;
+    bool aco = a->camera_follow_enabled, bco = b->camera_follow_enabled;
     a->volume_pct = b->volume_pct = 0;
     a->muted = b->muted = false;
+    a->led_brightness = b->led_brightness = 0;
+    a->lcd_backlight = b->lcd_backlight = 0;
+    a->led_enabled = b->led_enabled = false;
+    a->lcd_enabled = b->lcd_enabled = false;
+    a->camera_follow_enabled = b->camera_follow_enabled = false;
     bool diff = memcmp(a, b, sizeof(*a)) != 0;
     a->volume_pct = va; b->volume_pct = vb;
     a->muted = ma; b->muted = mb;
+    a->led_brightness = lab; b->led_brightness = lbb;
+    a->lcd_backlight = lac; b->lcd_backlight = lbc;
+    a->led_enabled = ale; b->led_enabled = ble;
+    a->lcd_enabled = alc; b->lcd_enabled = blc;
+    a->camera_follow_enabled = aco; b->camera_follow_enabled = bco;
     return diff;
 }
 
@@ -423,6 +454,9 @@ esp_err_t app_settings_set_behavior_flag(const char *field, bool value)
     else if (strcmp(field, "hourly_chime_enabled") == 0) target = &s_cfg.hourly_chime_enabled;
     else if (strcmp(field, "battery_icon_enabled") == 0) target = &s_cfg.battery_icon_enabled;
     else if (strcmp(field, "toast_overlay_enabled") == 0) target = &s_cfg.toast_overlay_enabled;
+    else if (strcmp(field, "led_enabled") == 0) target = &s_cfg.led_enabled;
+    else if (strcmp(field, "lcd_enabled") == 0) target = &s_cfg.lcd_enabled;
+    else if (strcmp(field, "camera_follow_enabled") == 0) target = &s_cfg.camera_follow_enabled;
     else if (strcmp(field, "servo_enabled") == 0) target = &s_cfg.servo_enabled;
     if (target == NULL) {
         xSemaphoreGive(s_lock);

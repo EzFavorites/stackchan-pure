@@ -43,8 +43,13 @@ typedef struct {
     bool soliloquy_enabled;
     bool hourly_chime_enabled;
     bool battery_icon_enabled;
-    bool toast_overlay_enabled;
-    bool servo_enabled;            ///< master servo switch (off = no init/no motion)
+    bool toast_overlay_enabled;   ///< warn/error toast band on the LCD
+    bool led_enabled;             ///< LED ring master switch (off = no LED output)
+    int led_brightness;           ///< LED peak brightness percent 0..100 (default 40)
+    bool lcd_enabled;             ///< LCD master switch (off = backlight 0 + no blits)
+    int lcd_backlight;            ///< LCD backlight brightness percent 0..100 (default 60)
+    bool camera_follow_enabled;   ///< camera tracking/face-cascade drives head+gaze
+    bool servo_enabled;           ///< master servo switch
     uint32_t auto_torque_release_ms;
     char audio_debug_udp_target[64];
     char agent_sidecar_url[160];
@@ -87,9 +92,10 @@ char *app_settings_render_json(bool redact);
 /// is unavailable. Sets *reboot_required when a change needs a restart.
 esp_err_t app_settings_put_json(const char *body, bool *reboot_required);
 
-/// Persist one of the four BehaviorFlags toggles; sets *reboot_required=true.
+/// Persist one behavior flag toggle (bool fields). led_enabled, lcd_enabled,
+/// camera_follow_enabled and servo_enabled apply immediately via
+/// app_core_apply_settings; the remaining flags need a reboot.
 esp_err_t app_settings_set_behavior_flag(const char *field, bool value);
-
 /// Update audio volume/mute in the cached config, atomically persist
 /// STACKCHAN.RON, then apply to the codec. ESP_ERR_INVALID_STATE = no SD,
 /// ESP_ERR_INVALID_ARG = out of range, ESP_FAIL = SD write failed.

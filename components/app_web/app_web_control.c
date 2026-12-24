@@ -22,9 +22,14 @@ static esp_err_t behavior_persist_reply(httpd_req_t *req, esp_err_t err,
 {
     if (err == ESP_OK) {
         app_core_apply_settings();
-        /* servo_enabled takes effect immediately (applied by
-         * app_core_apply_settings); the other flags are read at boot. */
-        bool reboot = field == NULL || strcmp(field, "servo_enabled") != 0;
+        /* servo_enabled, led_enabled, lcd_enabled and camera_follow_enabled
+         * take effect immediately (app_core_apply_settings); the other flags
+         * are read at boot. */
+        bool reboot = field == NULL ||
+                      (strcmp(field, "servo_enabled") != 0 &&
+                       strcmp(field, "led_enabled") != 0 &&
+                       strcmp(field, "lcd_enabled") != 0 &&
+                       strcmp(field, "camera_follow_enabled") != 0);
         return web_send_json_status(req, "200 OK",
                                     reboot ? "{\"reboot_required\":true}\n"
                                            : "{\"reboot_required\":false}\n");

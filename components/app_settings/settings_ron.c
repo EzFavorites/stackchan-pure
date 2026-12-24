@@ -3,6 +3,7 @@
 
 #include <stdarg.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 /* ------------------------------------------------------------------ */
@@ -25,6 +26,11 @@ void settings_defaults(app_settings_t *c)
     c->target_smoothing_alpha = 1.0f;
     c->esp_now_channel = -1;
     c->tx_rate_hz = 5;
+    c->led_enabled = true;
+    c->led_brightness = 40;
+    c->lcd_enabled = true;
+    c->lcd_backlight = 60;
+    c->camera_follow_enabled = true;
     c->servo_enabled = true;
 }
 
@@ -217,6 +223,11 @@ void settings_parse_ron(const char *text, app_settings_t *c)
         ron_bool(b, n, "hourly_chime_enabled", &c->hourly_chime_enabled);
         ron_bool(b, n, "battery_icon_enabled", &c->battery_icon_enabled);
         ron_bool(b, n, "toast_overlay_enabled", &c->toast_overlay_enabled);
+        ron_bool(b, n, "led_enabled", &c->led_enabled);
+        ron_int(b, n, "led_brightness", &c->led_brightness);
+        ron_bool(b, n, "lcd_enabled", &c->lcd_enabled);
+        ron_int(b, n, "lcd_backlight", &c->lcd_backlight);
+        ron_bool(b, n, "camera_follow_enabled", &c->camera_follow_enabled);
         ron_bool(b, n, "servo_enabled", &c->servo_enabled);
         ron_u32(b, n, "auto_torque_release_ms", &c->auto_torque_release_ms);
         ron_str(b, n, "audio_debug_udp_target", c->audio_debug_udp_target, sizeof(c->audio_debug_udp_target));
@@ -238,6 +249,10 @@ void settings_parse_ron(const char *text, app_settings_t *c)
     }
     if (c->volume_pct < 0) c->volume_pct = 0;
     if (c->volume_pct > 100) c->volume_pct = 100;
+    if (c->led_brightness < 0) c->led_brightness = 0;
+    if (c->led_brightness > 100) c->led_brightness = 100;
+    if (c->lcd_backlight < 0) c->lcd_backlight = 0;
+    if (c->lcd_backlight > 100) c->lcd_backlight = 100;
 }
 
 /* ------------------------------------------------------------------ */
@@ -324,6 +339,11 @@ esp_err_t settings_render_ron(const app_settings_t *c, char *out, size_t cap)
     ron_push_fmt(out, cap, &p, "        hourly_chime_enabled: %s,\n", c->hourly_chime_enabled ? "true" : "false");
     ron_push_fmt(out, cap, &p, "        battery_icon_enabled: %s,\n", c->battery_icon_enabled ? "true" : "false");
     ron_push_fmt(out, cap, &p, "        toast_overlay_enabled: %s,\n", c->toast_overlay_enabled ? "true" : "false");
+    ron_push_fmt(out, cap, &p, "        led_enabled: %s,\n", c->led_enabled ? "true" : "false");
+    ron_push_fmt(out, cap, &p, "        led_brightness: %d,\n", c->led_brightness);
+    ron_push_fmt(out, cap, &p, "        lcd_enabled: %s,\n", c->lcd_enabled ? "true" : "false");
+    ron_push_fmt(out, cap, &p, "        lcd_backlight: %d,\n", c->lcd_backlight);
+    ron_push_fmt(out, cap, &p, "        camera_follow_enabled: %s,\n", c->camera_follow_enabled ? "true" : "false");
     ron_push_fmt(out, cap, &p, "        servo_enabled: %s,\n", c->servo_enabled ? "true" : "false");
     ron_push_fmt(out, cap, &p, "        auto_torque_release_ms: %lu,\n", (unsigned long)c->auto_torque_release_ms);
     ron_push_str(out, cap, &p, "        ", "audio_debug_udp_target", c->audio_debug_udp_target);
