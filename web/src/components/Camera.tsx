@@ -1,4 +1,4 @@
-import { Show, createMemo, createSignal } from "solid-js";
+import { Show, createMemo, createSignal, onMount } from "solid-js";
 import { authedFetch, postJson } from "../auth";
 import { showToast, snapshot } from "../store";
 import { t } from "../i18n";
@@ -37,11 +37,37 @@ function rgb565beToImageData(buf: Uint8Array): ImageData {
 
 export function Camera() {
   const previewActive = createMemo(() => snapshot()?.camera_mode ?? false);
+  const [follow, setFollow] = createSignal<boolean | null>(null);
   // Visibility marker for the canvas — `true` once a snapshot has
   // been fetched and rendered. Plain bool because we never hold the
   // image bytes in JS state; the canvas owns them.
   const [hasSnapshot, setHasSnapshot] = createSignal(false);
   let canvasRef: HTMLCanvasElement | undefined;
+
+  const loadFollow = async () => {
+    try {
+      const res = await fetch("/settings");
+      if (!res.ok) return;
+      const c = (await res.json()) as { behavior: { camera_follow_enabled: boolean } };
+      setFollow(c.behavior.camera_follow_enabled);
+    } catch (e) {
+      showToast(e instanceof Error ? e.message : String(e), true);
+    }
+  };
+  onMount(loadFollow);
+
+  const toggleFollow = async (value: boolean) => {
+    try {
+      await postJson("/behavior", { field: "camera_follow_enabled", value });
+      setFollow(value);
+      showToast(
+        t(value ? "toast.flag.on" : "toast.flag.off", { field: t("camera.follow") }),
+      );
+    } catch (e) {
+      showToast(e instanceof Error ? e.message : String(e), true);
+      await loadFollow();
+    }
+  };
 
   const toggleMode = async () => {
     const next = !previewActive();
@@ -87,7 +113,6 @@ export function Camera() {
       showToast((e as Error).message, true);
     }
   };
-
   return (
     <section>
       <h2>{t("camera.title")}</h2>
@@ -103,6 +128,14 @@ export function Camera() {
         <button type="button" onClick={view}>
           {t("camera.view")}
         </button>
+        <label>
+          <input
+            type="checkbox"
+            checked={follow() === true}
+            onChange={(e) => void toggleFollow(e.currentTarget.checked)}
+          />
+          {t("camera.follow")}
+        </label>
       </div>
       <canvas
         ref={canvasRef}

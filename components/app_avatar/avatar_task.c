@@ -76,6 +76,14 @@ void avatar_task(void *arg)
     bool have_last = false;
     uint32_t last_render_ms = 0;
     uint32_t last_led_ms = 0;
+    /* Wake-edge detector: `/wake` resets the LED throttle so the correct
+     * ring colour returns on the very next tick (fixes the sleep gap where
+     * the 33 ms steady push re-lit the emotion colour during sleep). */
+    bool was_sleeping = false;
+    /* LED master-switch edge: when the switch drops we clear the ring once
+     * so no stale colour stays lit; on re-enable the throttle is reset so
+     * the correct colour returns immediately. */
+    bool was_led_on = true;
     uint32_t last_usb_poll_ms = 0;
     bool usb_power = false;
     /* External writer (camera preview) last owned the LCD. */
@@ -142,7 +150,11 @@ void avatar_task(void *arg)
                     s.d_rgb_set = true;
                     s.d_r = kf->r; s.d_g = kf->g; s.d_b = kf->b;
                     apply_led = true;
-                    led_r = kf->r; led_g = kf->g; led_b = kf->b;
+                    /* Dance RGB obeys the brightness control too: scale the
+                     * raw 0..255 keyframe by the runtime peak. */
+                    led_r = led_scale_channel(kf->r, s.led_peak);
+                    led_g = led_scale_channel(kf->g, s.led_peak);
+                    led_b = led_scale_channel(kf->b, s.led_peak);
                 }
             }
             if (s.d_pan_set || s.d_tilt_set) {
@@ -356,6 +368,14 @@ void avatar_task(void *arg)
         /* Camera preview owns the LCD while camera_mode is on (app_camera
          * blits frames); the avatar modifiers keep ticking in the background. */
         bool camera_view = s.camera_mode;
+        /* Runtime display/LED switches (app_core_apply_settings writes them
+         * under this same lock; the flags below are consumed here). */
+        bool lcd_on = s.lcd_enabled;
+        bool lcd_force = s.lcd_force_redraw;
+        if (lcd_force) s.lcd_force_redraw = false;
+        bool led_on = s.led_enabled;
+        bool led_refresh = s.led_force_refresh;
+        if (led_refresh) s.led_force_refresh = false;
 
         /* Steady-state LED ring: emotion palette with breath envelope unless
          * a dance keyframe holds an explicit RGB override. */
@@ -363,7 +383,7 @@ void avatar_task(void *arg)
             uint32_t base = s.dec_listen_active ? LED_LISTEN_PALETTE
                                                 : led_palette_for(s.emotion);
             uint8_t br = (strcmp(s.emotion, "surprised") == 0)
-                             ? LED_BRIGHTNESS_PEAK
+                             ? s.led_peak
                              : led_breath_brightness(now);
             uint8_t r8 = (uint8_t)((base >> 16) & 0xFF);
             uint8_t g8 = (uint8_t)((base >> 8) & 0xFF);
@@ -376,21 +396,34 @@ void avatar_task(void *arg)
 
         xSemaphoreGive(s_lock);
 
-        /* --- side effects outside the avatar lock --- */
+        /* --- side effects outside the avatar lock ---
+         * Sleep and the LED master switch both suppress every LED output
+         * (steady, dance RGB, listen). The clear path runs on dance-end and
+         * is idempotent, so it stays live. */
+        bool led_visible = !req.sleeping && led_on;
+        if (was_sleeping && !req.sleeping) last_led_ms = 0;
+        if (was_led_on && !led_on) leds_clear();   /* disable edge: dark ring */
+        if (!was_led_on && led_on) last_led_ms = 0; /* re-enable: push next tick */
+        was_led_on = led_on;
+        if (led_refresh && led_visible) last_led_ms = 0;
         if (clear_led) leds_clear();
-        else if (apply_led) leds_set(led_r, led_g, led_b);
-        if (steady_led && !apply_led && !clear_led &&
-            (uint32_t)(now - last_led_ms) >= LED_STEADY_PERIOD_MS) {
+        else if (apply_led && led_visible) leds_set(led_r, led_g, led_b);
+        if (led_visible && steady_led && !apply_led && !clear_led &&
+            (last_led_ms == 0 ||
+             (uint32_t)(now - last_led_ms) >= LED_STEADY_PERIOD_MS)) {
             leds_push_steady(steady_px);
             last_led_ms = now;
         }
+        was_sleeping = req.sleeping;
         if (dance_head) app_head_set_dance_pose(true, dance_pan, dance_tilt);
         else if (dance_ended) app_head_set_dance_pose(false, 0.0f, 0.0f);
-
         bool important = !have_last || important_differs(&req, &last);
         bool animation_due = !req.sleeping && (uint32_t)(now - last_render_ms) >= AVATAR_RENDER_PERIOD_MS;
-        if (important || animation_due) {
+        /* lcd_force = the lcd_enabled re-enable edge: redraw the whole face
+         * once (the LCD held stale pixels, so the per-band diff is stale). */
+        if ((important || animation_due || lcd_force) && lcd_on) {
             if (!camera_view) {
+                if (lcd_force) face_dirty_state_invalidate(ds);
                 app_face_frame_t face = {
                     .emotion = req.emotion,
                     .palette = req.palette,

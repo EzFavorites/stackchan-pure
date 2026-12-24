@@ -132,6 +132,17 @@ bool app_avatar_is_sleeping(void);
 void app_avatar_set_camera_mode(bool enabled);
 bool app_avatar_camera_mode(void);
 
+/// LCD master switch: false pauses every LCD blit (avatar + camera preview)
+/// and turns the backlight off; true restores the backlight to
+/// behavior.lcd_backlight and forces the next avatar frame to redraw.
+void app_avatar_set_lcd_enabled(bool enabled);
+bool app_avatar_lcd_enabled(void);
+
+/// Camera-follow master switch: false stops the camera tracker / face cascade
+/// from driving the head or the avatar gaze (preview + capture keep running).
+void app_avatar_set_camera_follow(bool enabled);
+bool app_avatar_camera_follow(void);
+
 void app_avatar_start_listen(uint32_t duration_ms);
 void app_avatar_enter_pairing(uint32_t duration_ms);
 /// True while the pairing window armed by `app_avatar_enter_pairing` is

@@ -397,9 +397,12 @@ static char *mcp_call_tool(long long id, const char *tool, const cJSON *args)
         esp_err_t err = app_settings_set_behavior_flag(field, value);
         if (err == ESP_OK) {
             app_core_apply_settings();
-            if (strcmp(field, "servo_enabled") == 0) {
+            if (strcmp(field, "servo_enabled") == 0 ||
+                strcmp(field, "led_enabled") == 0 ||
+                strcmp(field, "lcd_enabled") == 0 ||
+                strcmp(field, "camera_follow_enabled") == 0) {
                 return mcp_ok_text(id,
-                    "{\"reboot_required\":false,\"detail\":\"servo switch applied immediately\"}");
+                    "{\"reboot_required\":false,\"detail\":\"applied immediately\"}");
             }
             return mcp_ok_text(id,
                 "{\"reboot_required\":true,\"detail\":\"behavior flag persisted; reboot to apply\"}");

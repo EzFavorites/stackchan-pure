@@ -105,6 +105,21 @@ bool app_core_valid_motion(const char *v)
                          strcmp(v, "shake") == 0 || strcmp(v, "laugh") == 0);
 }
 
+/* Apply the persisted LCD / backlight / camera-follow controls. The LCD
+ * enable edge is handled inside app_avatar_set_lcd_enabled (dirty invalidation);
+ * the backlight write here keeps the AXP2101 regulator in sync with the
+ * LCD switch. */
+static void apply_display_controls(const app_settings_t *cfg)
+{
+    app_avatar_set_lcd_enabled(cfg->lcd_enabled);
+    app_avatar_set_camera_follow(cfg->camera_follow_enabled);
+    int bl = cfg->lcd_backlight;
+    if (bl < 0) bl = 0;
+    if (bl > 100) bl = 100;
+    /* lcd_enabled=false must leave the panel dark. */
+    bsp_power_set_backlight(cfg->lcd_enabled ? (uint8_t)bl : 0);
+}
+
 static void on_body_touch(uint8_t left, uint8_t centre, uint8_t right)
 {
     (void)left;
@@ -122,6 +137,7 @@ esp_err_t app_core_init(void)
         app_head_set_auto_torque_release_ms(cfg.auto_torque_release_ms);
         bsp_servo_set_trims(cfg.pan_trim_deg, cfg.tilt_trim_deg);
         app_head_set_enabled(cfg.servo_enabled);
+        apply_display_controls(&cfg);
     }
     app_runtime_state_t rt;
     app_runtime_get(&rt);
@@ -368,7 +384,6 @@ esp_err_t app_core_play_dance_json(const char *body)
     free(frames);
     return err;
 }
-
 esp_err_t app_core_apply_settings(void)
 {
     app_settings_t cfg;
@@ -376,6 +391,7 @@ esp_err_t app_core_apply_settings(void)
         app_head_set_auto_torque_release_ms(cfg.auto_torque_release_ms);
         bsp_servo_set_trims(cfg.pan_trim_deg, cfg.tilt_trim_deg);
         app_head_set_enabled(cfg.servo_enabled);
+        apply_display_controls(&cfg);
     }
     app_avatar_reload_flags();
     app_time_on_settings_changed();

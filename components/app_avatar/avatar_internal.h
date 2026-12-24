@@ -3,6 +3,7 @@
 #include "app_avatar.h"
 #include "app_face.h"
 #include "face_dirty.h"
+#include "led_ring.h"
 
 #include <freertos/FreeRTOS.h>
 #include <freertos/semphr.h>
@@ -20,18 +21,15 @@
 #define BLINK_CLOSED_MS 180
 #define BLINK_OPEN_BASE_MS 5200
 
-#define LED_BRIGHTNESS_PEAK      102
-#define LED_BREATH_TROUGH_NUM    6
-#define LED_BREATH_TROUGH_DEN    10
-#define LED_BREATH_CYCLE_MS      6000
-#define LED_LISTEN_PALETTE       0x10C0A0u
-#define LED_STEADY_PERIOD_MS     33
-
 typedef struct {
     char emotion[16];
     char mood[16];
     char geometry[16];
     char palette[24];
+    char decorator[16];
+
+    bool sleeping;
+    bool camera_mode;
 
     bool hold_active;
     char hold_emotion[16];
@@ -58,7 +56,6 @@ typedef struct {
     uint32_t dec_loud_until;
     bool dec_shake_active;
     uint32_t dec_shake_until;
-    char decorator[16];
 
     app_avatar_perception_t perception;
     bool touch_was;
@@ -78,10 +75,13 @@ typedef struct {
     bool soliloquy_enabled;
     bool battery_icon_enabled;
     bool toast_overlay_enabled;
+    bool led_enabled;
+    uint8_t led_peak;             /* round(brightness% * 255 / 100) */
+    bool led_force_refresh;       /* re-enable edge: push ring next tick */
+    bool lcd_enabled;
+    bool lcd_force_redraw;        /* re-enable edge: invalidate dirty */
+    bool camera_follow_enabled;   /* camera tracking drives head + gaze */
     uint32_t soliloquy_next;
-
-    bool sleeping;
-    bool camera_mode;
 
     bool blink_closed;
     uint32_t blink_phase_start;
@@ -142,11 +142,7 @@ uint32_t now_ms(void);
 bool due(uint32_t now, uint32_t deadline);
 void copy_str(char *dst, size_t cap, const char *src);
 void apply_flags_locked(void);
-
-uint32_t led_palette_for(const char *e);
 uint8_t led_breath_brightness(uint32_t now);
-uint16_t led_rgb_to_565(uint8_t r, uint8_t g, uint8_t b);
-uint8_t led_scale_channel(uint8_t ch, uint8_t mul);
 void leds_clear(void);
 void leds_push_steady(uint16_t px);
 void leds_set(uint8_t r, uint8_t g, uint8_t b);

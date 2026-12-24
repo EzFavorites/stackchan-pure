@@ -242,8 +242,9 @@ const EN: Record<string, string> = {
   "camera.hide": "Hide preview",
   "camera.capture": "Capture frame",
   "camera.view": "View capture",
+  "camera.follow": "Follow the camera (tracking + gaze)",
   "camera.hint":
-    "Preview swaps the LCD between avatar and live camera; tracking continues either way. Capture writes /sd/CAPTURE.565 (raw QVGA RGB565); View capture fetches and renders it.",
+    "Preview swaps the LCD between avatar and live camera. Follow gates whether camera tracking drives the head and gaze. Capture writes /sd/CAPTURE.565 (raw QVGA RGB565); View capture fetches and renders it.",
   "toast.camera.preview": "camera preview",
   "toast.camera.avatar": "avatar mode",
   "toast.capture.queued": "capture queued — fetch with View capture in ~500 ms",
@@ -339,6 +340,17 @@ const EN: Record<string, string> = {
     " is absent). A later live change via the Behavior page's Palette and Face cards (POST /palette / POST /face-geometry) persists to the runtime store and wins on subsequent boots. Leave a field as ",
   "appearance.hint.c": " to fall back to the firmware default.",
   "toast.appearance.saved": "saved — boot appearance applies on next reboot",
+
+  // Runtime display (LED ring + LCD backlight)
+  "display.title": "Display",
+  "display.led.enabled": "LED ring",
+  "display.led.brightness": "LED brightness",
+  "display.lcd.enabled": "LCD",
+  "display.lcd.backlight": "LCD backlight",
+  "display.hint": "LED/LCD toggles apply immediately; sliders persist on release.",
+  "toast.led.brightness": "LED brightness → {v}%",
+  "toast.lcd.backlight": "LCD backlight → {v}%",
+  "toast.display.unavailable": "display settings unavailable (no SD card)",
 
   // Recovery
   "recovery.title": "Recovery",
@@ -556,8 +568,9 @@ const ZH: Record<string, string> = {
   "camera.hide": "隐藏预览",
   "camera.capture": "拍摄一帧",
   "camera.view": "查看拍摄结果",
+  "camera.follow": "跟随摄像头（追踪 + 视线）",
   "camera.hint":
-    "预览在形象与实时画面之间切换 LCD，两种模式下追踪都继续运行。拍摄写入 /sd/CAPTURE.565（原始 QVGA RGB565）；「查看拍摄结果」取回并渲染。",
+    "预览在形象与实时画面之间切换 LCD；「跟随摄像头」决定摄像头追踪是否驱动头部与视线。拍摄写入 /sd/CAPTURE.565（原始 QVGA RGB565）；「查看拍摄结果」取回并渲染。",
   "toast.camera.preview": "摄像头预览",
   "toast.camera.avatar": "形象模式",
   "toast.capture.queued": "已排入拍摄队列 —— 约 500 ms 后用「查看拍摄结果」取回",
@@ -631,6 +644,17 @@ const ZH: Record<string, string> = {
   "toast.settings.saved-reboot": "已保存 — mdns / sntp / 追踪参数的改动需重启生效",
   "toast.settings.saved": "已保存 — 无需重启即生效",
   "toast.backup.downloaded": "备份已下载",
+
+  // Runtime display (LED ring + LCD backlight)
+  "display.title": "显示",
+  "display.led.enabled": "LED 灯环",
+  "display.led.brightness": "LED 亮度",
+  "display.lcd.enabled": "LCD 屏幕",
+  "display.lcd.backlight": "LCD 背光",
+  "display.hint": "LED/LCD 开关立即生效；滑块在释放时持久化。",
+  "toast.led.brightness": "LED 亮度 → {v}%",
+  "toast.lcd.backlight": "LCD 背光 → {v}%",
+  "toast.display.unavailable": "显示设置不可用（无 SD 卡）",
 
   "appearance.title": "启动外观",
   "appearance.palette": "配色",

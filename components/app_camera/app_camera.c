@@ -42,11 +42,14 @@ static TaskHandle_t s_task;
 static volatile bool s_available;
 static volatile bool s_capture_pending;
 
-static tracker_t s_tracker;
+static bool s_latch_was_locked;
+/* Camera-follow edge detection: when the switch drops, the tracking hold
+ * and engagement latch are cleared once so the head returns to idle. */
+static bool s_follow_prev = true;
 static tracker_latch_t s_latch;
+static tracker_t s_tracker;
 static bool s_tracker_ready;
 static uint32_t s_last_step_ms;
-static bool s_latch_was_locked;
 
 /* Face cascade (Viola–Jones) overlay state. The cascade's ~80–120 ms
  * cost is amortised across camera frames: it only starts on the
@@ -160,9 +163,9 @@ static void camera_task(void *arg)
         uint16_t w = 0, h = 0;
         uint32_t fmt = 0;
         int64_t t_frame = esp_timer_get_time();  /* frame-start */
-        int64_t t_fetch0;
         int64_t t_blit0, t_blit1;
-        int64_t t_track0, t_track1;
+        int64_t t_fetch0;
+        int64_t t_track0 = t_frame, t_track1;
         int64_t t_pub0, t_pub1;
         bool released = false;
         if (s_prev_frame_us != 0) {
@@ -208,10 +211,12 @@ static void camera_task(void *arg)
                          (unsigned)len, (unsigned)CAMERA_FRAME_BYTES);
             }
         }
-        if (app_avatar_camera_mode() && len >= CAMERA_FRAME_BYTES) {
+        if (app_avatar_camera_mode() && app_avatar_lcd_enabled() &&
+            len >= CAMERA_FRAME_BYTES) {
             /* Push the frame straight from the mmap buffer: its bytes are
              * already wire (big-endian) order, so the panel blit copies
-             * them as-is -- no swap, no intermediate buffer. */
+             * them as-is -- no swap, no intermediate buffer.
+             * lcd_enabled=false pauses every panel write (backlight off). */
             t_blit0 = esp_timer_get_time();
             bsp_display_blit_be(data);
             t_blit1 = esp_timer_get_time();
@@ -221,8 +226,30 @@ static void camera_task(void *arg)
                 if (us > s_perf.blit_max) s_perf.blit_max = us;
             }
         }
-        if (s_tracker_ready && len >= CAMERA_FRAME_BYTES) {
-            t_track0 = esp_timer_get_time();
+        bool follow = app_avatar_camera_follow();
+        if (follow && !s_follow_prev) {
+            /* Follow just re-enabled: restart the tracker cadence so the
+             * first step doesn't see a giant dt from the disabled gap. */
+            s_last_step_ms = now_ms_cam();
+        }
+        if (!follow && s_follow_prev) {
+            /* Follow just disabled: release the tracking hold so the head
+             * returns to idle, forget the latch + engagement hysteresis and
+             * publish a neutral perception (gaze stops tracking). */
+            app_head_set_track_pose(false, 0.0f, 0.0f);
+            tracker_latch_reset(&s_latch);
+            tracker_engage_reset(&s_engage);
+            s_latch_was_locked = false;
+            s_have_pending = false;
+            s_last_face_present = false;
+            s_last_face_nx = s_last_face_ny = 0.0f;
+            app_avatar_perception_t p;
+            memset(&p, 0, sizeof(p));
+            app_avatar_set_perception(&p);
+        }
+        s_follow_prev = follow;
+
+        if (s_tracker_ready && len >= CAMERA_FRAME_BYTES && follow) {
             uint32_t now = now_ms_cam();
             uint32_t dt_ms = now - s_last_step_ms;
             s_last_step_ms = now;

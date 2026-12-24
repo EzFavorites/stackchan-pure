@@ -97,44 +97,13 @@ static const app_dance_kf_t k_motion_laugh[] = {
 
 /* --- steady-state LED ring (stackchan-core/src/leds.rs::render_leds) --- */
 
-uint32_t led_palette_for(const char *e)
-{
-    if (strcmp(e, "neutral") == 0)   return 0xFFFFE8u;
-    if (strcmp(e, "happy") == 0)     return 0xFFB020u;
-    if (strcmp(e, "sad") == 0)       return 0x1530A0u;
-    if (strcmp(e, "sleepy") == 0)    return 0x301448u;
-    if (strcmp(e, "surprised") == 0) return 0x30E0FFu;
-    if (strcmp(e, "angry") == 0)     return 0xFF2020u;
-    if (strcmp(e, "doubt") == 0)     return 0x805090u;
-    if (strcmp(e, "boring") == 0)    return 0x505040u;
-    if (strcmp(e, "hi") == 0)        return 0xFFE040u;
-    if (strcmp(e, "loved") == 0)     return 0xFF60A0u;
-    if (strcmp(e, "curious") == 0)   return 0x40D080u;
-    if (strcmp(e, "confused") == 0)  return 0xA0A030u;
-    if (strcmp(e, "mad") == 0)       return 0xFF4010u;
-    return 0xFFFFE8u;
-}
+/* The pure colour/brightness math lives in led_ring.c (host-testable);
+ * app_avatar.c keeps only the FreeRTOS-backed push wrappers and the
+ * state-dependent breath envelope. */
 
 uint8_t led_breath_brightness(uint32_t now)
 {
-    uint32_t phase = now % LED_BREATH_CYCLE_MS;
-    uint32_t half = LED_BREATH_CYCLE_MS / 2;
-    uint32_t within = phase < half ? phase : (LED_BREATH_CYCLE_MS - phase);
-    uint32_t t = within * 255u / half;
-    uint32_t peak = LED_BRIGHTNESS_PEAK;
-    uint32_t trough = peak * LED_BREATH_TROUGH_NUM / LED_BREATH_TROUGH_DEN;
-    return (uint8_t)(trough + (peak - trough) * t / 255u);
-}
-
-uint16_t led_rgb_to_565(uint8_t r, uint8_t g, uint8_t b)
-{
-    return (uint16_t)((((uint16_t)(r & 0xF8)) << 8) | (((uint16_t)(g & 0xFC)) << 3) |
-                      ((uint16_t)b >> 3));
-}
-
-uint8_t led_scale_channel(uint8_t ch, uint8_t mul)
-{
-    return (uint8_t)((uint32_t)ch * (uint32_t)mul / 255u);
+    return led_breath_channel(s.led_peak, now);
 }
 
 void leds_clear(void)
@@ -153,8 +122,7 @@ void leds_push_steady(uint16_t px)
 
 void leds_set(uint8_t r, uint8_t g, uint8_t b)
 {
-    uint16_t px = (uint16_t)((((uint16_t)(r & 0xF8)) << 8) | (((uint16_t)(g & 0xFC)) << 3) |
-                             ((b & 0xF8) >> 3));
+    uint16_t px = led_rgb_to_565(r, g, b);
     uint16_t buf[BSP_PY32_LED_COUNT];
     for (int i = 0; i < BSP_PY32_LED_COUNT; ++i) buf[i] = px;
     bsp_py32_set_leds(buf, BSP_PY32_LED_COUNT);
@@ -164,9 +132,18 @@ void apply_flags_locked(void)
 {
     app_settings_t cfg;
     if (app_settings_get(&cfg) == ESP_OK) {
+        bool led_was = s.led_enabled;
         s.soliloquy_enabled = cfg.soliloquy_enabled;
         s.battery_icon_enabled = cfg.battery_icon_enabled;
         s.toast_overlay_enabled = cfg.toast_overlay_enabled;
+        s.led_enabled = cfg.led_enabled;
+        /* peak = round(pct * 255 / 100); default 40 -> 102 (legacy
+         * LED_BRIGHTNESS_PEAK). */
+        s.led_peak = (uint8_t)((uint32_t)cfg.led_brightness * 255u + 50u) / 100u;
+        if (cfg.led_enabled && !led_was) {
+            /* Re-enable: next avatar tick pushes the ring immediately. */
+            s.led_force_refresh = true;
+        }
     }
 }
 
@@ -473,6 +450,48 @@ bool app_avatar_camera_mode(void)
     return v;
 }
 
+void app_avatar_set_lcd_enabled(bool enabled)
+{
+    if (s_lock == NULL) return;
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    bool was = s.lcd_enabled;
+    s.lcd_enabled = enabled;
+    if (enabled && !was) s.lcd_force_redraw = true;
+    xSemaphoreGive(s_lock);
+    ESP_LOGI(TAG, "lcd -> %s", enabled ? "on" : "off");
+}
+
+bool app_avatar_lcd_enabled(void)
+{
+    bool v = true;
+    if (s_lock != NULL) {
+        xSemaphoreTake(s_lock, portMAX_DELAY);
+        v = s.lcd_enabled;
+        xSemaphoreGive(s_lock);
+    }
+    return v;
+}
+
+void app_avatar_set_camera_follow(bool enabled)
+{
+    if (s_lock == NULL) return;
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    s.camera_follow_enabled = enabled;
+    xSemaphoreGive(s_lock);
+    ESP_LOGI(TAG, "camera follow -> %s", enabled ? "on" : "off");
+}
+
+bool app_avatar_camera_follow(void)
+{
+    bool v = true;
+    if (s_lock != NULL) {
+        xSemaphoreTake(s_lock, portMAX_DELAY);
+        v = s.camera_follow_enabled;
+        xSemaphoreGive(s_lock);
+    }
+    return v;
+}
+
 void app_avatar_start_listen(uint32_t duration_ms)
 {
     if (s_lock == NULL) return;
@@ -578,7 +597,11 @@ void app_avatar_reload_flags(void)
     if (s_lock == NULL) return;
     xSemaphoreTake(s_lock, portMAX_DELAY);
     apply_flags_locked();
+    bool led_on = s.led_enabled;
     xSemaphoreGive(s_lock);
+    /* Disabling the LED switch must extinguish the ring immediately
+     * (the avatar task suppresses further pushes while it is off). */
+    if (!led_on) leds_clear();
 }
 
 esp_err_t app_avatar_play_dance(const app_dance_kf_t *frames, size_t count)
