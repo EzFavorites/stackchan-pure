@@ -13,6 +13,8 @@
 #include <sys/mman.h>
 #include <sys/time.h>
 #include <unistd.h>
+#include <esp_timer.h>
+#include "hw_trace.h"
 
 /*
  * GC0308 DVP camera over espressif/esp_video — the same path xiaozhi-esp32
@@ -29,7 +31,11 @@
 
 #define TAG "bsp/camera"
 
-#define CAM_BUFFER_COUNT 2
+/* 3 in-flight buffers: the camera task holds a fetched frame across the
+ * blit + tracker + cascade work (~ms); a third free buffer lets the DVP
+ * keep filling while one is held (2 was the tight minimum). DVP buffers
+ * land in PSRAM (DVP_MEM_CAPS), +150 KiB. */
+#define CAM_BUFFER_COUNT 3
 
 static int s_fd = -1;
 static void *s_buf[CAM_BUFFER_COUNT];
@@ -235,7 +241,13 @@ esp_err_t bsp_camera_fetch(const uint8_t **data, size_t *len,
         memset(&buf, 0, sizeof(buf));
         buf.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
         buf.memory = V4L2_MEMORY_MMAP;
+        int64_t wait_us = esp_timer_get_time();
         if (ioctl(s_fd, VIDIOC_DQBUF, &buf) != 0) {
+            wait_us = esp_timer_get_time() - wait_us;
+            /* One 1 s DQBUF deadline = one empty 2-3 frame pipeline: the
+             * frame the sensor was filling was still held by the caller. */
+            HW_LOGW("camera", "DQBUF wait %lus (frames held?)",
+                    (unsigned long)wait_us);
             return ESP_FAIL;
         }
         if (buf.index >= CAM_BUFFER_COUNT || s_buf[buf.index] == NULL) {

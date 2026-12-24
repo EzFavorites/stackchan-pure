@@ -6,20 +6,21 @@
  *   - POST /camera/capture queues a still; the next completed frame is
  *     written raw RGB565 big-endian to /sd/CAPTURE.565 (153600 bytes).
  *   - GET /camera/snapshot reads that file (app_web).
- *   - camera_mode is display-only: while on, each frame is byte-swapped to
- *     panel-native uint16 and blitted to the LCD (the avatar task skips its
- *     own face blit in camera mode). Tracking/preview never gate capture.
+ *   - camera_mode is display-only: while on, each frame's big-endian bytes
+ *     are blitted to the LCD as-is (the avatar task skips its own face
+ *     blit in camera mode). Tracking/preview never gate capture.
  *
  * The stream runs continuously (20 FPS) so captures are prompt, matching
- * upstream xiaozhi/StackChan and the Rust task. Frame processing is
- * zero-copy for capture; only the preview path copies into a PSRAM buffer.
+ * upstream xiaozhi/StackChan and the Rust task. Frames are zero-copy
+ * end-to-end: the panel blit memcpys the camera's big-endian bytes
+ * straight into its band buffer (no PSRAM intermediate).
  */
 
 #include "app_camera.h"
 
 #include "app_avatar.h"
-#include "app_head.h"
 #include "app_settings.h"
+#include "app_head.h"
 #include "bsp_cores3.h"
 #include "bsp_sd.h"
 #include "camera_frame.h"
@@ -31,8 +32,7 @@
 #include <esp_log.h>
 #include <esp_timer.h>
 #include <freertos/FreeRTOS.h>
-#include <freertos/task.h>
-#include <stdio.h>
+#include "hw_trace.h"
 #include <string.h>
 
 static const char *TAG = "app/camera";
@@ -63,6 +63,20 @@ static uint8_t s_cascade_phase;
 /* 96x96 ROI integral images (~122 KiB), PSRAM-resident. NULL when the
  * allocation fails — the cascade is then skipped (tracking-only). */
 static tracker_cascade_scratch_t *s_cascade_scratch;
+
+/* HW trace: per-segment frame-loop timings (esp_timer µs, sums+maxes,
+ * one [hw]camera line every 32 frames). Segments: fetch (incl. the DQBUF
+ * wait), blit, track (tracker+cascade+head pose), pub (engage+perception
+ * publish), interval (frame start to frame start). ~100 B internal .bss. */
+static struct {
+    int64_t fetch_sum, fetch_max;
+    int64_t blit_sum, blit_max;
+    int64_t track_sum, track_max;
+    int64_t pub_sum, pub_max;
+    int64_t int_sum, int_max;
+    uint32_t n, fails;
+} s_perf;
+static int64_t s_prev_frame_us;
 
 static void save_capture(const uint8_t *data, size_t len)
 {
@@ -120,19 +134,6 @@ static void build_tracker_config(tracker_config_t *out)
 static void camera_task(void *arg)
 {
     (void)arg;
-    uint16_t *preview = (uint16_t *)heap_caps_malloc(
-        CAMERA_FRAME_BYTES, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-    if (preview == NULL) {
-        preview = (uint16_t *)heap_caps_malloc(CAMERA_FRAME_BYTES, MALLOC_CAP_8BIT);
-    }
-    if (preview == NULL) {
-        ESP_LOGW(TAG, "preview buffer alloc failed (%u bytes); camera idle",
-                 (unsigned)CAMERA_FRAME_BYTES);
-        s_available = false;
-        s_task = NULL;
-        vTaskDelete(NULL);
-        return;
-    }
     ESP_LOGI(TAG, "camera task running");
 
     /* Initialise the block-grid tracker with the settings overlay. */
@@ -158,8 +159,32 @@ static void camera_task(void *arg)
         size_t len = 0;
         uint16_t w = 0, h = 0;
         uint32_t fmt = 0;
+        int64_t t_frame = esp_timer_get_time();  /* frame-start */
+        int64_t t_fetch0;
+        int64_t t_blit0, t_blit1;
+        int64_t t_track0, t_track1;
+        int64_t t_pub0, t_pub1;
+        bool released = false;
+        if (s_prev_frame_us != 0) {
+            int64_t dt = t_frame - s_prev_frame_us;
+            s_perf.int_sum += dt;
+            if (dt > s_perf.int_max) s_perf.int_max = dt;
+        }
+        s_prev_frame_us = t_frame;
+        t_fetch0 = esp_timer_get_time();
         esp_err_t err = bsp_camera_fetch(&data, &len, &w, &h, &fmt);
+        {
+            int64_t us = esp_timer_get_time() - t_fetch0;
+            s_perf.fetch_sum += us;
+            if (us > s_perf.fetch_max) s_perf.fetch_max = us;
+        }
         if (err != ESP_OK) {
+            s_perf.fails++;
+            /* First failure + every 64th: one line each (a DQBUF
+             * timeout already logs per 1 s stall in bsp_camera). */
+            if (s_perf.fails == 1 || (s_perf.fails % 64u) == 0) {
+                HW_LOGW("camera", "fetch fail #%u", (unsigned)s_perf.fails);
+            }
             vTaskDelay(pdMS_TO_TICKS(50));
             continue;
         }
@@ -169,17 +194,35 @@ static void camera_task(void *arg)
                 ESP_LOGI(TAG, "capture frame %ux%u pixfmt=0x%08x bytes=%u",
                          (unsigned)w, (unsigned)h, (unsigned)fmt,
                          (unsigned)len);
+                int64_t t_save0 = esp_timer_get_time();
                 save_capture(data, CAMERA_FRAME_BYTES);
+                {
+                    int64_t us = esp_timer_get_time() - t_save0;
+                    if (us > 100000) { /* > 100 ms on the SD SPI3 bus */
+                        HW_LOGW("camera", "capture save %lus (SD)",
+                                (unsigned long)us);
+                    }
+                }
             } else {
                 ESP_LOGW(TAG, "capture frame short (%u < %u bytes)",
                          (unsigned)len, (unsigned)CAMERA_FRAME_BYTES);
             }
         }
         if (app_avatar_camera_mode() && len >= CAMERA_FRAME_BYTES) {
-            camera_frame_be_to_native(data, preview, CAMERA_FRAME_PIXELS);
-            bsp_display_blit(preview);
+            /* Push the frame straight from the mmap buffer: its bytes are
+             * already wire (big-endian) order, so the panel blit copies
+             * them as-is -- no swap, no intermediate buffer. */
+            t_blit0 = esp_timer_get_time();
+            bsp_display_blit_be(data);
+            t_blit1 = esp_timer_get_time();
+            {
+                int64_t us = t_blit1 - t_blit0;
+                s_perf.blit_sum += us;
+                if (us > s_perf.blit_max) s_perf.blit_max = us;
+            }
         }
         if (s_tracker_ready && len >= CAMERA_FRAME_BYTES) {
+            t_track0 = esp_timer_get_time();
             uint32_t now = now_ms_cam();
             uint32_t dt_ms = now - s_last_step_ms;
             s_last_step_ms = now;
@@ -234,6 +277,23 @@ static void camera_task(void *arg)
                 }
             }
 
+            t_track1 = esp_timer_get_time();
+            {
+                int64_t us = t_track1 - t_track0;
+                s_perf.track_sum += us;
+                if (us > s_perf.track_max) s_perf.track_max = us;
+            }
+
+            /* The camera frame is fully consumed here (tracker_step +
+             * cascade scan_begin copied its ROI into scratch; the slice
+             * reads only scratch). Release the mmap buffer before the
+             * possibly lock-blocked engage + perception publish, so the
+             * DVP can refill it while we wait on avatar / head locks. */
+            bsp_camera_release();
+            released = true;
+
+            t_pub0 = esp_timer_get_time();
+
             /* Advance engagement hysteresis with this frame's face. */
             tracker_engage_step(&s_engage, s_last_face_present,
                                 s_last_face_nx, s_last_face_ny, now);
@@ -252,11 +312,42 @@ static void camera_task(void *arg)
             p.face_nx = s_last_face_nx;
             p.face_ny = s_last_face_ny;
             app_avatar_set_perception(&p);
+            t_pub1 = esp_timer_get_time();
+            {
+                int64_t us = t_pub1 - t_pub0;
+                s_perf.pub_sum += us;
+                if (us > s_perf.pub_max) s_perf.pub_max = us;
+            }
+            if (++s_perf.n >= 32) {
+                HW_LOGI("camera",
+                        "f32 int=%lu/%lu fetch=%lu/%lu blit=%lu/%lu"
+                        " track=%lu/%lu pub=%lu/%lu fails=%lu",
+                        (unsigned long)(s_perf.int_sum / s_perf.n),
+                        (unsigned long)s_perf.int_max,
+                        (unsigned long)(s_perf.fetch_sum / s_perf.n),
+                        (unsigned long)s_perf.fetch_max,
+                        (unsigned long)(s_perf.blit_sum / s_perf.n),
+                        (unsigned long)s_perf.blit_max,
+                        (unsigned long)(s_perf.track_sum / s_perf.n),
+                        (unsigned long)s_perf.track_max,
+                        (unsigned long)(s_perf.pub_sum / s_perf.n),
+                        (unsigned long)s_perf.pub_max,
+                        (unsigned long)s_perf.fails);
+                s_perf.n = 0;
+                s_perf.fetch_sum = s_perf.fetch_max = 0;
+                s_perf.blit_sum = s_perf.blit_max = 0;
+                s_perf.track_sum = s_perf.track_max = 0;
+                s_perf.pub_sum = s_perf.pub_max = 0;
+                s_perf.int_sum = s_perf.int_max = 0;
+            }
         }
-        bsp_camera_release();
+        /* Not released above when the tracker is disabled or the frame is
+         * short (no `data` consumer): re-queue it for the DVP. */
+        if (!released) {
+            bsp_camera_release();
+        }
     }
 }
-
 esp_err_t app_camera_init(void)
 {
     if (s_task != NULL) {
