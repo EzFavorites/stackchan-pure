@@ -32,6 +32,7 @@
 #include <services/gatt/ble_svc_gatt.h>
 #include <nimble/nimble_port.h>
 #include <nimble/nimble_port_freertos.h>
+#include "esp_attr.h"
 #include "freertos/task.h"
 
 #include "app_audio.h"
@@ -116,9 +117,12 @@ static uint16_t s_h_cam_capture, s_h_ssid, s_h_psk;
 static uint16_t s_h_blufi_write, s_h_blufi_notify;
 static uint16_t s_h_dis_mfr, s_h_dis_model, s_h_dis_fw;
 
-/* NUS RX reassembly (desktop LineFramer). */
-static stackchan_desktop_framer_t s_framer;
-static uint8_t s_line_pool[8][STACKCHAN_DESKTOP_MAX_LINE];
+/* NUS RX reassembly (desktop LineFramer). Both buffers are 72 KiB of
+ * internal DRAM if left plain: the 8 KiB framer absorbs a line while it
+ * arrives and the 64 KiB pool holds up to 8 complete lines for the
+ * desktop control task. Neither is DMA'd and both sit in PSRAM. */
+static stackchan_desktop_framer_t s_framer EXT_RAM_BSS_ATTR;
+static uint8_t s_line_pool[8][STACKCHAN_DESKTOP_MAX_LINE] EXT_RAM_BSS_ATTR;
 static uint8_t *s_line_ptrs[8];
 static bool s_framer_ready;
 

@@ -11,6 +11,21 @@
 #include <freertos/task.h>
 #include <string.h>
 
+/* Panel wire order. The Rust reference (mipidsi ILI9342CRgb565,
+ * ColorOrder::Bgr + ColorInversion::Inverted) emits RGB565 pixels
+ * high-byte-first. The C avatar canvas holds native little-endian u16
+ * (`(r<<11)|(g<<5)|b`), so every pixel must be byte-swapped before SPI
+ * — same for the camera preview (camera_frame_be_to_native already
+ * produced native LE). bsp_display_blit's contract: native-LE in, BE on
+ * the wire. */
+static inline uint16_t lcd_swap16(uint16_t v)
+{
+    return (uint16_t)((v >> 8) | (v << 8));
+}
+
+/* Band geometry + the async-transfer wait budget. 240/8 = 30 bands; the
+ * counting semaphore holds that many outstanding completions at worst. */
+enum { BAND_ROWS = 8, BAND_COUNT_MAX = 30, BLIT_TX_TIMEOUT_MS = 200 };
 
 /*
  * CoreS3 LCD BSP: panel init + full-frame RGB565 blit.
@@ -51,6 +66,26 @@ static const lcd_init_cmd_t s_ili9342e_cmds[] = {
 static esp_lcd_panel_io_handle_t s_panel_io;
 static esp_lcd_panel_handle_t s_panel;
 static SemaphoreHandle_t s_lock;
+/* Async SPI color-transfer completion. esp_lcd_panel_io_spi enqueues
+ * each band's DMA with trans_queue_depth=10 and returns immediately;
+ * the band buffer must not be rewritten until the transfer actually
+ * finishes. The trans-done callback signals a counting semaphore that
+ * bsp_display_blit waits on before reusing `band`. */
+static SemaphoreHandle_t s_tx_done_sem;
+static volatile bool s_tx_inflight;
+
+static bool lcd_color_trans_done(esp_lcd_panel_io_handle_t io,
+                                 esp_lcd_panel_io_event_data_t *edata,
+                                 void *user_ctx)
+{
+    (void)io; (void)edata; (void)user_ctx;
+    s_tx_inflight = false;
+    BaseType_t hi = pdFALSE;
+    if (s_tx_done_sem != NULL) {
+        xSemaphoreGiveFromISR(s_tx_done_sem, &hi);
+    }
+    return hi == pdTRUE;
+}
 
 
 /* --- AW9523 / FT6336 helpers (I2C1, addrs 0x58 and 0x38) -------------- */
@@ -114,13 +149,23 @@ esp_err_t bsp_display_init(void)
     esp_lcd_panel_io_spi_config_t io_config = {
         .cs_gpio_num = BSP_LCD_SPI_CS,
         .dc_gpio_num = BSP_LCD_SPI_DC,
-        .spi_mode = 2,
+        /* Rust mipidsi uses SpiMode::_0; the C port was on mode 2 and the
+         * panel latched data on the wrong edge. */
+        .spi_mode = 0,
         .pclk_hz = 40 * 1000 * 1000,
         .trans_queue_depth = 10,
         .lcd_cmd_bits = 8,
         .lcd_param_bits = 8,
     };
     err = esp_lcd_new_panel_io_spi(SPI3_HOST, &io_config, &s_panel_io);
+    if (err != ESP_OK) return err;
+
+    /* Register the color-transfer-done callback so bsp_display_blit can
+     * wait for each band's DMA before reusing the shared band buffer. */
+    esp_lcd_panel_io_callbacks_t io_cbs = {
+        .on_color_trans_done = lcd_color_trans_done,
+    };
+    err = esp_lcd_panel_io_register_event_callbacks(s_panel_io, &io_cbs, NULL);
     if (err != ESP_OK) return err;
 
     esp_lcd_panel_dev_config_t panel_config = {
@@ -165,6 +210,10 @@ esp_err_t bsp_display_init(void)
     if (s_lock == NULL) {
         return ESP_ERR_NO_MEM;
     }
+    s_tx_done_sem = xSemaphoreCreateCounting(BAND_COUNT_MAX, 0);
+    if (s_tx_done_sem == NULL) {
+        return ESP_ERR_NO_MEM;
+    }
     ESP_LOGI(TAG, "ILI9342 display ready (%dx%d)", BSP_LCD_WIDTH, BSP_LCD_HEIGHT);
     return ESP_OK;
 }
@@ -187,15 +236,36 @@ esp_err_t bsp_display_blit(const uint16_t *frame)
     bsp_spi_bus_lcd_mode();
     for (int y0 = 0; y0 < BSP_LCD_HEIGHT; y0 += BAND) {
         int rows = BSP_LCD_HEIGHT - y0 < BAND ? BSP_LCD_HEIGHT - y0 : BAND;
-        memcpy(band, frame + (size_t)y0 * BSP_LCD_WIDTH,
-               (size_t)rows * BSP_LCD_WIDTH * sizeof(uint16_t));
+        size_t pixels = (size_t)rows * BSP_LCD_WIDTH;
+        const uint16_t *src = frame + (size_t)y0 * BSP_LCD_WIDTH;
+        /* Native little-endian canvas -> big-endian wire, matching the
+         * Rust ILI9342CRgb565. Swap here (not at the callers) so every
+         * path (avatar face + camera preview) shares one wire contract. */
+        for (size_t i = 0; i < pixels; ++i) {
+            band[i] = lcd_swap16(src[i]);
+        }
+        s_tx_inflight = true;
         esp_err_t err = esp_lcd_panel_draw_bitmap(s_panel, 0, y0, BSP_LCD_WIDTH,
                                                   y0 + rows, band);
         if (err != ESP_OK) {
+            s_tx_inflight = false;
             bsp_spi_bus_unlock();
             xSemaphoreGive(s_lock);
             ESP_LOGE(TAG, "draw_bitmap y=%d failed: %s", y0, esp_err_to_name(err));
             return err;
+        }
+        /* esp_lcd_panel_io_spi enqueues the DMA and returns; wait for the
+         * transfer to actually complete before the next band overwrites
+         * `band`. Timeout keeps a wedged DMA from deadlocking the blit. */
+        if (s_tx_inflight) {
+            if (xSemaphoreTake(s_tx_done_sem, pdMS_TO_TICKS(BLIT_TX_TIMEOUT_MS))
+                    != pdTRUE) {
+                s_tx_inflight = false;
+                bsp_spi_bus_unlock();
+                xSemaphoreGive(s_lock);
+                ESP_LOGE(TAG, "draw_bitmap y=%d tx timeout", y0);
+                return ESP_ERR_TIMEOUT;
+            }
         }
     }
     bsp_spi_bus_unlock();

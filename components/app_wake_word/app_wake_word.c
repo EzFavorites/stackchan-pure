@@ -32,6 +32,7 @@
 
 #include "app_wake_word.h"
 
+#include "esp_attr.h"
 #include <esp_log.h>
 #include <esp_timer.h>
 #include <esp_wn_iface.h>   /* esp_wn_iface_t, wakenet_state_t, det_mode_t */
@@ -90,7 +91,7 @@ typedef struct {
     uint64_t detect_us;
 } wake_state_t;
 
-static wake_state_t s_wake = {
+static wake_state_t s_wake EXT_RAM_BSS_ATTR = {
     .ring_lock = portMUX_INITIALIZER_UNLOCKED,
 };
 static TaskHandle_t s_task;

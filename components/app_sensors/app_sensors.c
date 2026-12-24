@@ -2,6 +2,7 @@
 #include "app_health.h"
 #include "bsp_cores3.h"
 
+#include "esp_attr.h"
 #include <esp_log.h>
 #include <esp_timer.h>
 #include <freertos/FreeRTOS.h>
@@ -39,7 +40,7 @@ typedef struct {
     app_sensors_snapshot_t snap;
 } history_entry_t;
 
-static history_entry_t s_hist[APP_SENSOR_HISTORY_CAP];
+static history_entry_t s_hist[APP_SENSOR_HISTORY_CAP] EXT_RAM_BSS_ATTR;
 static int s_hist_count;
 static int s_hist_head; /* next write slot */
 

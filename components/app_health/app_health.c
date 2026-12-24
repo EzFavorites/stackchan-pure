@@ -1,5 +1,6 @@
 #include "app_health.h"
 
+#include "esp_attr.h"
 #include <cJSON.h>
 #include <esp_log.h>
 #include <esp_timer.h>
@@ -58,7 +59,7 @@ static channel_t s_ch[APP_CH_COUNT] = {
     {"mdns",      1,  {0}, 0, 0},
 };
 
-static event_t s_events[EVENT_CAP];
+static event_t s_events[EVENT_CAP] EXT_RAM_BSS_ATTR;
 static int s_event_head;      /* next write slot */
 static int s_event_count;     /* valid entries in ring */
 static uint32_t s_event_total;

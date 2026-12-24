@@ -619,6 +619,47 @@ provisioning commit（2026-12-24，主机端构建验证完成，待设备验证
   permission 34 / render 14 / queue_item 3 / blufi / wake_framer /
   audio_queue / esp_now / camera_frame。
 
+### 6.2t 设备首轮验收：内部 RAM 耗尽 + 屏幕字节序/band 竞态修复（2026-12-24，构建 + 主机测试验证完成）
+
+- **背景**：烧录 `2d77606` 后启动日志（`logs/docker-boot-0.txt`）显示
+  `heap_init` 内部 RAM 仅 75 KiB，4104 ms 起 SD 读 / camera DVP DMA /
+  BLE controller / HTTPD / mcp / console / time / mdns 全部
+  `ESP_ERR_NO_MEM`，主 HTTP 80 未起（WiFi 连上但无法通信）。同时 owner
+  目视反馈：屏幕颜色与 Rust 不一致、表情线条错位/缺线。
+- **根因 1（内部 RAM）**：`nm` 显示内部 DRAM ≥1 KiB 静态 144.0 KiB，
+  其中 `app_ble` `s_line_pool`（64 KiB）+ `s_framer`（8 KiB）、
+  `app_audio` `tone`（24 KiB）+ `chirp_buf`（16 KiB）、`app_wake_word`
+  `s_wake`（6 KiB）合计 ~115 KiB。
+  **修复**：`sdkconfig.defaults` 开启
+  `CONFIG_SPIRAM_ALLOW_BSS_SEG_EXTERNAL_MEMORY` + `NOINIT`，上述缓冲全部
+  `EXT_RAM_BSS_ATTR` 移入 `.ext_ram.bss`（PSRAM）；`app_health` `s_events`
+  （6.6 KiB）+ `app_sensors` `s_hist`（3.1 KiB）一并移入；`app_wake_word`
+  `drain_ring` 栈 scratch 从 2560 降为 512 采样（原 5 KiB 在 4 KiB 任务栈
+  上）。内部 DRAM ≥1 KiB 静态 **144.0 → 18.8 KiB**（释放 125 KiB）。
+  提交 `4d37b05c` + `71b972be`。
+- **根因 2（陈旧 err）**：`app_main.c` 里 `app_blufi_init()` 是 `void`，
+  原代码 `err = app_blufi_init(); if (err != ESP_OK)` 用陈旧 `err`（来自
+  `app_ble_init`）导致同一失败重复日志。修复：`app_blufi_init()` 单独调用
+  无返回值检查；每个 init 步骤各记一次失败。提交 `4d37b05c`。
+- **根因 3（屏幕字节序）**：Rust `ILI9342CRgb565`（`ColorOrder::Bgr` +
+  `ColorInversion::Inverted`）推大端（高字节先）；C 画布是 native-LE u16，
+  `bsp_display_blit` 原样 `memcpy` 进 band 直发 SPI → 高低字节反了。
+  **修复**：`bsp_display_blit` 拷贝进 band 时逐像素 `lcd_swap16`
+  （native-LE → BE wire）；avatar 与 camera 预览（`camera_frame_be_to_native`
+  已转 native-LE）统一走此契约。提交 `dcdb3fab`。
+- **根因 4（SPI mode）**：C `spi_mode = 2`，Rust `SpiMode::_0`。修复为 0。
+- **根因 5（band 异步竞态）**：`esp_lcd_panel_io_spi`（`trans_queue_depth=10`）
+  `draw_bitmap` 异步入队，返回时 DMA 未完成；下一轮 `memcpy` 覆盖正在传输的
+  `band` → 线条错位/缺线。**修复**：注册 `on_color_trans_done` + counting
+  semaphore，每 band 后等 DMA 完成再复用 `band`（200 ms 超时返回
+  `ESP_ERR_TIMEOUT`，不 deadlock）。提交 `dcdb3fab`。
+- 构建：`firmware-c/build.sh build` 通过（`0x246f30`，app 分区余 54%）。
+  主机测试全绿（face 102 / tracker 105 / desktop 101 / permission 34 /
+  render 14 / queue_item 3 / blufi / wake_framer / audio_queue / esp_now /
+  camera_frame）。
+- 待设备：重新烧录后核对 `mem[start..boot complete]` 内部 RAM 回升、
+  主 HTTP 80 可达、SD/camera/BLE 初始化成功、屏幕颜色正确且表情完整。
+
 ### 6.3 仍待实现
 
 - **P3d 视觉**：剩余为桌面 permission/render 的设备端观察（6.2r 待设备）

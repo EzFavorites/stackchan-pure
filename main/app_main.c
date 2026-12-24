@@ -30,14 +30,25 @@
 
 #include <esp_err.h>
 #include <esp_event.h>
+#include <esp_heap_caps.h>
 #include <esp_log.h>
 #include <esp_netif.h>
 #include <freertos/FreeRTOS.h>
-#include <freertos/task.h>
 #include <nvs_flash.h>
 #include <stdlib.h>
 
 static const char *TAG = "app/main";
+
+/* Boot-time memory telemetry: one line at each subsystem boundary so a
+ * low-internal-RAM regression is visible in the log without a debugger.
+ * Called on the main task only, before the subsystems that allocate. */
+static void log_internal_heap(const char *where)
+{
+    size_t internal = heap_caps_get_free_size(MALLOC_CAP_INTERNAL);
+    size_t spiram = heap_caps_get_free_size(MALLOC_CAP_SPIRAM);
+    ESP_LOGI(TAG, "mem[%s]: internal=%u KiB spiram=%u KiB",
+             where, (unsigned)(internal / 1024), (unsigned)(spiram / 1024));
+}
 
 /* Supervisor pre-reset hook: release servo holding torque before a
  * controlled reset so a stalled head cannot keep drawing a current spike
@@ -140,6 +151,7 @@ void app_main(void)
 
     /* Non-essential subsystems are non-fatal: a missing/failed peripheral
      * must never abort the boot loop before the control plane exists. */
+    log_internal_heap("start");
     err = bsp_audio_init();
     if (err != ESP_OK) ESP_LOGW(TAG, "audio bsp init failed: %s", esp_err_to_name(err));
     err = app_audio_init();
@@ -234,16 +246,22 @@ void app_main(void)
     err = app_sidecar_init();
     if (err != ESP_OK) ESP_LOGW(TAG, "sidecar init failed: %s", esp_err_to_name(err));
     /* P3d: GC0308 camera capture/preview (non-fatal when absent). */
+    log_internal_heap("avatar+camera");
     err = app_camera_init();
     if (err != ESP_OK) ESP_LOGW(TAG, "camera init failed: %s", esp_err_to_name(err));
     err = app_wake_word_init();
     if (err != ESP_OK) ESP_LOGW(TAG, "wake word init failed: %s", esp_err_to_name(err));
     err = app_esp_now_init();
     if (err != ESP_OK) ESP_LOGW(TAG, "esp-now init failed: %s", esp_err_to_name(err));
+    log_internal_heap("ble");
     err = app_ble_init();
     if (err != ESP_OK) ESP_LOGW(TAG, "ble init failed: %s", esp_err_to_name(err));
+    /* app_blufi_init() is void: it registers the RX callback on the
+     * already-running NimBLE host and allocates nothing, so there is no
+     * failure to log (previously its err was clobbered and app_ble_init's
+     * result got logged twice). */
     app_blufi_init();
-    if (err != ESP_OK) ESP_LOGW(TAG, "ble init failed: %s", esp_err_to_name(err));
+
     /* Desktop command surface (status/owner/name/unpair/turn/push)
      * consumes NUS RX via the BLE inbound callback. */
     err = app_desktop_control_start();
@@ -282,7 +300,7 @@ void app_main(void)
     app_boot_mark_boot_complete();
     app_health_record(APP_EVENT_LIFECYCLE,
                       wifi_ok ? "boot: WiFi connected" : "boot: WiFi offline");
-
+    log_internal_heap("boot complete");
     ESP_LOGI(TAG, "init complete; IP=%s (rescue on port %u)",
              app_wifi_ip_string(), (unsigned)rescue_port);
     while (1) {

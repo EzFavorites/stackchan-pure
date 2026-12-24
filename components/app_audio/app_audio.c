@@ -5,6 +5,7 @@
 #include "audio_queue.h"
 #include "bsp_cores3.h"
 
+#include "esp_attr.h"
 #include <esp_heap_caps.h>
 #include <esp_log.h>
 #include <esp_timer.h>
@@ -269,7 +270,9 @@ static void play_stream(const int16_t *samples, uint32_t count, uint32_t my_stop
 /* --- 1 kHz probe tone, synthesised at runtime ------------------------ */
 static void play_probe_tone(uint32_t my_stop_gen)
 {
-    static int16_t tone[PROBE_SAMPLES];
+    /* 24 KiB synth tone; internal DRAM is scarce, keep it in PSRAM
+     * (play_stream only reads it — no DMA descriptor requirement). */
+    static int16_t tone[PROBE_SAMPLES] EXT_RAM_BSS_ATTR;
     static bool tone_ready = false;
     if (!tone_ready) {
         for (uint32_t i = 0; i < PROBE_SAMPLES; ++i) {
@@ -331,8 +334,9 @@ static void play_item(const audio_queue_item_t *item, uint32_t my_stop_gen)
                  item->phrase, item->locale);
         return;
     }
-    /* Chirps are locale-independent SFX. */
-    static int16_t chirp_buf[8192];
+    /* Chirps are locale-independent SFX. 16 KiB synth buffer lives in
+     * PSRAM (played through the small internal chunk copies). */
+    static int16_t chirp_buf[8192] EXT_RAM_BSS_ATTR;
     uint32_t n = chirp_render(c, chirp_buf, sizeof(chirp_buf) / sizeof(chirp_buf[0]));
     if (n == 0) {
         ESP_LOGW(TAG, "chirp '%s' too long for synth buffer", item->phrase);
