@@ -715,47 +715,6 @@ provisioning commit（2026-12-24，主机端构建验证完成，待设备验证
 - 待设备：重烧后核对表情无错位、`hwlog status` 可查、servo/power/LED
   trace 行可见且可 `hwlog off` 静音。
 
-### 6.2w 相机预览刷新卡顿：主机测量 + I/O 修复 + 帧供/面板 trace（2026-12-25，构建 + 主机测试验证完成）
-
-- **现象**：CoreS3 上 `camera_mode` 开 → 预览每帧刷新“数秒”（本机
-  观察帧间隔 ≫1 s，CPU 明显空闲）。主机微基准（cambench）：单帧全部
-  CPU ≈0.2 ms（`be_to_native` 0.019 ms、blit band 交换/拷贝 ~0 ms、
-  `tracker_step` 0.111 ms、cascade 全扫描 0.063 ms、32 窗口切片
-  0.044 ms）⇒ CPU 不是瓶颈；卡顿在 I/O。
-- **根因（esp_video 内部核实）**：DQBUF 等 `ready_sem`
-  （`esp_video.c:1322`，超时 1 s，`VIDIOC_S_DQBUF_TIMEOUT`）；驱动
-  `VIDIOC_REQBUFS` 把缓冲数钳制到 2
-  （`esp_video_device_common.c:144-149`），帧缓冲在 PSRAM
-  （`DVP_MEM_CAPS`）。2 缓冲下 camera task 持帧跨 blit+tracker+cascade
-  ~ms，DVP 只剩 1 个可写缓冲；任何额外阻塞（面板 band DMA 等待、
-  head I2C1 锁、SD SPI3 写）→ 无缓冲可填 → 下一 DQBUF 等新帧。
-  另：预览路径 `camera_frame_be_to_native` + `bsp_display_blit`
-  （内部又 `lcd_swap16`）对 camera 帧做净零双重字节交换，白耗一次
-  153600 B 拷贝 + 一个 153600 B PSRAM 中间缓冲。
-- **修复**：
-  - `bsp_camera.c`：`CAM_BUFFER_COUNT` 2→3（+150 KiB PSRAM，DVP 在
-    相机任务持帧期间继续填）；`bsp_camera_fetch` DQBUF 失败记录等待
-    µs（`[hw]camera DQBUF wait ...`）。
-  - `bsp_display.c`：band 循环重构为 `blit_bands(frame, be_copy, tag)`；
-    新增 `bsp_display_blit_be`（RGB565X 帧原样 `memcpy` 进 band，不再
-    逐像素交换）；`bsp_display_blit` 委托 `blit_bands(...,"sw")`。
-    新增 `[hw]display blit[sw|be] ...` 拷贝/DMA 分段统计 + 超时计数。
-  - `app_camera.c`：预览直推 `bsp_display_blit_be(data)`（零转换、无
-    中间缓冲，删除 153600 B PSRAM `preview`）；`bsp_camera_release()`
-    提前到 cascade 门之后（帧在 tracker_step / scan_begin 后不再被
-    读，slice 只读 scratch），在 head/avatar 锁阻塞前归还 DVP 缓冲。
-    新增每 32 帧 `[hw]camera f32 ...`（interval/fetch/blit/track/pub
-    均 + max、fails）。
-  - `app_camera/CMakeLists.txt` REQUIRES +`app_trace`。
-  - `tests/test_camera_frame.c` 新增“swap∘be_to_native == 原字节”恒等
-    测试（证明直推 BE 帧与旧路径网线像素一致）。
-- 构建：`./build.sh build` 通过，0 新增警告；主机测试全绿
-  （camera_frame 含新恒等测试）。
-- 待设备：重烧后核对 `[hw]camera f32` interval≈50 ms（20 FPS）、
-  fetch 均/最大 ≪100 ms 且 `DQBUF wait`/`fetch fail` 零；`[hw]display
-  blit[be] dma` 均值 ~2 ms、`to=0`（无 `draw_bitmap tx timeout`）；
-  camera_mode 开→首帧 / 关→表情回绘 ≤200 ms；`mem` 内部不变。
-
 ### 6.2x 相机预览刷新卡顿：主机测量 + I/O 修复 + 帧供/面板 trace（2026-12-25，构建 + 主机测试验证完成）
 
 - **背景**：CoreS3 上 `camera_mode` 开 → 预览每帧刷新“数秒”（本机
@@ -796,6 +755,33 @@ provisioning commit（2026-12-24，主机端构建验证完成，待设备验证
   fetch 均/最大 <100 ms 且 `DQBUF wait` / `fetch fail` 零；`[hw]display
   blit[be] dma` 均值 ~2 ms、`to=0`（无 `draw_bitmap tx timeout`）；
   camera_mode 开→首帧 / 关→表情回绘 ≤200 ms；`mem` 内部不变。
+
+### 6.2y 显示 dirty-band blit（逐 band 脏区追踪 + 按 span 推送）（2026-12-25，主机端验证完成，待设备验证）
+
+- **背景**：`bsp_display_blit` 每帧全量推送 30 band（240/8），表情/眨眼/
+  气泡/toast 等局部变化也全屏刷。Rust 侧 `DirtyBands` 按 band 追踪脏区、
+  只推送变化 band。本阶段把同语义移植到纯 C（不照搬 Rust 代码）。
+- **脏区追踪**：新增 `components/app_face/face_dirty.{c,h}`（纯整数数据，
+  无 HAL 依赖，主机端可测）。30 个 band × 半开 x-span `[x0,x1)`（120 B，
+  无内部 DRAM 静态占用）。`face_dirty_state_diff` 对渲染后的 canvas 与
+  上一帧 shadow 做逐像素 diff，得到精确每 band span；`span`/`rect`/
+  `union`/`full` 助手与 Rust `DirtyBands` 语义一致（span 粒度，非整 band）。
+- **按 band blit**：`bsp_display_blit_bands(frame, x0, x1)` 新增（保留
+  `bsp_display_blit` 全量接口）。复用既有 5120 B band 缓冲 + 每 band
+  LE→BE 交换 + 无条件等 DMA（`bcc477f` 契约）+ 入口 drain。
+- **接入**：`avatar_task` 渲染后 diff → 有变化 band 走 banded blit，
+  首帧 / 相机退出 / blit 失败强制全量；相机预览帧仍全量（`app_camera`
+  未动）。shadow 帧 153600 B 走 SPIRAM 优先堆分配（非内部 DRAM 静态）。
+- **可观测**：每 2 s `HW_LOGI("display", "face blit: bands=N/30 ...")` +
+  `/health` 新增 `display_blit{bands,bytes,us,full}`。
+- **测试**：`tests/test_face_dirty.c`（主机端，真实渲染帧 diff 对比暴力
+  扫描；眨眼仅眼 band、静态零、清回背景 union、palette 全 dirty、blit
+  失败后全量）+ Rust `DirtyBands` 单测镜像。接入 `run_host_tests.sh`。
+- 构建：`./build.sh build` 通过。主机测试全绿（face 102 金样不变 +
+  face_dirty 新增 + 其余全套）。
+- 待设备：烧录后核对表情无错位、`/health` 的 `display_blit.bands`
+  在静态表情下远小于 30、`hwlog` 中 `display` 行可见。
+
 
 ### 6.3 仍待实现
 

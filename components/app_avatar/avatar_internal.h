@@ -2,6 +2,7 @@
 
 #include "app_avatar.h"
 #include "app_face.h"
+#include "face_dirty.h"
 
 #include <freertos/FreeRTOS.h>
 #include <freertos/semphr.h>
@@ -131,6 +132,11 @@ typedef struct {
 extern av_state_t s;
 extern SemaphoreHandle_t s_lock;
 extern uint16_t *s_frame;
+/* Previous-rendered face canvas (shadow) and the per-band dirty tracker. */
+extern uint16_t *s_prev_frame;
+extern face_dirty_state_t s_dirty;
+extern app_avatar_blit_stats_t s_blit_stats;
+extern SemaphoreHandle_t s_blit_stats_lock;
 
 uint32_t now_ms(void);
 bool due(uint32_t now, uint32_t deadline);

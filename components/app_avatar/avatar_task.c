@@ -5,6 +5,8 @@
 #include "app_health.h"
 #include "app_sensors.h"
 #include "bsp_cores3.h"
+#include "face_dirty.h"
+#include "hw_trace.h"
 
 #include <esp_log.h>
 #include <esp_timer.h>
@@ -76,7 +78,11 @@ void avatar_task(void *arg)
     uint32_t last_led_ms = 0;
     uint32_t last_usb_poll_ms = 0;
     bool usb_power = false;
-
+    /* External writer (camera preview) last owned the LCD. */
+    bool last_camera_view = false;
+    /* Periodic observability: dirty-band stats vs a full-frame blit. */
+    uint32_t stats_next_ms = 0;
+    face_dirty_state_t *ds = &s_dirty;
     while (1) {
         vTaskDelay(pdMS_TO_TICKS(AVATAR_TASK_MS));
         app_health_beat(APP_CH_AVATAR);
@@ -405,6 +411,10 @@ void avatar_task(void *arg)
                     .mouth_open = req.mouth_open,
                 };
                 if (s_frame != NULL) {
+                    /* Camera just exited: the LCD holds camera preview
+                     * pixels, so the diff against the last face frame is
+                     * meaningless — force a full blit. */
+                    if (last_camera_view) face_dirty_state_invalidate(ds);
                     app_face_render_frame(&face, s_frame, esp_timer_get_time());
                     /* Pairing passkey overlay (BLE numeric-compare). */
                     uint32_t pk = app_ble_passkey();
@@ -416,13 +426,71 @@ void avatar_task(void *arg)
                         };
                         face_draw_passkey(&cv, (unsigned)pk);
                     }
-                    bsp_display_blit(s_frame);
+                    /* Per-band diff against the previous frame's contents.
+                     * `prev == NULL` (boot or failed shadow alloc) forces a
+                     * full-frame blit. */
+                    face_dirty_state_diff(ds, s_frame,
+                                         face_dirty_state_needs_full(ds));
+
+                    /* Copy the freshly rendered frame into the shadow
+                     * reference so the next frame's diff compares against
+                     * exactly what was pushed. */
+                    if (ds->prev != NULL) {
+                        memcpy(ds->prev, s_frame,
+                               FACE_CANVAS_W * FACE_CANVAS_H * sizeof(uint16_t));
+                    }
+
+                    bool full = face_dirty_state_needs_full(ds);
+                    esp_err_t err;
+                    int64_t t0 = esp_timer_get_time();
+                    if (full) {
+                        err = bsp_display_blit(s_frame);
+                    } else {
+                        face_dirty_t spans;
+                        face_dirty_state_spans(ds, &spans);
+                        err = bsp_display_blit_bands(s_frame, spans.x0, spans.x1);
+                    }
+                    int64_t t1 = esp_timer_get_time();
+                    face_dirty_state_commit(ds, err == ESP_OK);
+
+                    /* Observability: bands + bytes pushed vs a full frame. */
+                    int bands = 0, bytes = 0;
+                    if (full) {
+                        bands = FACE_DIRTY_BANDS;
+                        bytes = FACE_DIRTY_CANVAS_W * FACE_DIRTY_CANVAS_H * 2;
+                    } else {
+                        bands = face_dirty_count(&ds->cur);
+                        for (int b = 0; b < FACE_DIRTY_BANDS; ++b) {
+                            if (ds->cur.x0[b] < ds->cur.x1[b]) {
+                                bytes += (int)(ds->cur.x1[b] - ds->cur.x0[b]) *
+                                        FACE_DIRTY_BAND_ROWS * 2;
+                            }
+                        }
+                    }
+                    if (s_blit_stats_lock != NULL) {
+                        xSemaphoreTake(s_blit_stats_lock, portMAX_DELAY);
+                        s_blit_stats.bands = bands;
+                        s_blit_stats.bytes = bytes;
+                        s_blit_stats.us = (int)(t1 - t0);
+                        s_blit_stats.full = full;
+                        xSemaphoreGive(s_blit_stats_lock);
+                    }
+                    if (stats_next_ms == 0 || (uint32_t)(now - stats_next_ms) >= 2000u) {
+                        HW_LOGI("display",
+                                "face blit: bands=%d/%d bytes=%d/%d us=%lld%s",
+                                bands, FACE_DIRTY_BANDS, bytes,
+                                FACE_DIRTY_CANVAS_W * FACE_DIRTY_CANVAS_H * 2,
+                                (long long)(t1 - t0),
+                                full ? " (full)" : "");
+                        stats_next_ms = now;
+                    }
                 }
             }
             last = req;
             have_last = true;
             last_render_ms = now;
         }
+        last_camera_view = camera_view;
     }
 }
 

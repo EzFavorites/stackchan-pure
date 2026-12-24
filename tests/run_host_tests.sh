@@ -15,6 +15,18 @@ mkdir -p "$OUT_DIR"
 echo "== face golden =="
 "$TESTS_DIR/run_face_tests.sh"
 
+echo "== face dirty-band blit =="
+"$CC" -std=c11 -O2 -Wall -Wextra \
+    -I"$FIRMWARE_DIR/components/app_face/include" \
+    -I"$FIRMWARE_DIR/components/app_face" \
+    "$TESTS_DIR/test_face_dirty.c" \
+    "$FIRMWARE_DIR/components/app_face/face_dirty.c" \
+    "$FIRMWARE_DIR/components/app_face/face_prim.c" \
+    "$FIRMWARE_DIR/components/app_face/face_style.c" \
+    "$FIRMWARE_DIR/components/app_face/face_draw.c" \
+    "$FIRMWARE_DIR/components/app_face/app_face.c" \
+    -lm -o "$OUT_DIR/test_face_dirty"
+"$OUT_DIR/test_face_dirty"
 echo "== wake_framer =="
 "$CC" -std=c11 -O2 -Wall -Wextra \
     -I"$FIRMWARE_DIR/components/app_wake_word" \
