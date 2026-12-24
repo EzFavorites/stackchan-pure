@@ -73,7 +73,7 @@ if [ -n "${ESP_PORT:-}" ]; then
     DEV_ARGS+=(--device "$ESP_PORT:/dev/ttyUSB0")
 fi
 
-exec "$DOCKER" run --rm -i \
+"$DOCKER" run --rm -i \
     ${DEV_ARGS[@]+"${DEV_ARGS[@]}"} \
     -v "$PROJECT_DIR:/project" \
     -v "$PROJECT_DIR/.idf_components:/root/.cache/idf_components" \
@@ -81,3 +81,19 @@ exec "$DOCKER" run --rm -i \
     -e IDF_COMPONENT_CACHE_PATH=/root/.cache/idf_components \
     "$IMAGE" \
     idf.py "$@"
+
+# --- Internal RAM budget guard ------------------------------------------
+# After any `build`, verify the static internal DRAM budget on the host
+# (the container mounts $PROJECT_DIR as /project, so build/ is visible here).
+# See docs/MEMORY.md.
+for a in "$@"; do
+    if [ "$a" = "build" ]; then
+        ELF="$PROJECT_DIR/build/stackchan_c.elf"
+        if [ -f "$ELF" ]; then
+            python3 "$PROJECT_DIR/tools/check_mem_budget.py" "$ELF"
+        else
+            echo "warning: $ELF not found; skipping mem budget guard" >&2
+        fi
+        break
+    fi
+done
