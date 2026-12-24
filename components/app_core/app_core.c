@@ -612,6 +612,16 @@ char *app_core_health_json(void)
     default: img = "unknown"; break;
     }
     cJSON_AddStringToObject(root, "ota_image", img);
+    app_avatar_blit_stats_t bs;
+    app_avatar_get_blit_stats(&bs);
+    if (bs.bytes > 0) {
+        cJSON *blit = cJSON_CreateObject();
+        cJSON_AddNumberToObject(blit, "bands", bs.bands);
+        cJSON_AddNumberToObject(blit, "bytes", bs.bytes);
+        cJSON_AddNumberToObject(blit, "us", bs.us);
+        cJSON_AddBoolToObject(blit, "full", bs.full);
+        cJSON_AddItemToObject(root, "display_blit", blit);
+    }
     char *out = cJSON_PrintUnformatted(root);
     cJSON_Delete(root);
     return out;

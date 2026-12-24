@@ -715,6 +715,33 @@ provisioning commit（2026-12-24，主机端构建验证完成，待设备验证
 - 待设备：重烧后核对表情无错位、`hwlog status` 可查、servo/power/LED
   trace 行可见且可 `hwlog off` 静音。
 
+### 6.2w 显示 dirty-band blit（逐 band 脏区追踪 + 按 span 推送）（2026-12-25，主机端验证完成，待设备验证）
+
+- **背景**：`bsp_display_blit` 每帧全量推送 30 band（240/8），表情/眨眼/
+  气泡/toast 等局部变化也全屏刷。Rust 侧 `DirtyBands` 按 band 追踪脏区、
+  只推送变化 band。本阶段把同语义移植到纯 C（不照搬 Rust 代码）。
+- **脏区追踪**：新增 `components/app_face/face_dirty.{c,h}`（纯整数数据，
+  无 HAL 依赖，主机端可测）。30 个 band × 半开 x-span `[x0,x1)`（120 B，
+  无内部 DRAM 静态占用）。`face_dirty_state_diff` 对渲染后的 canvas 与
+  上一帧 shadow 做逐像素 diff，得到精确每 band span；`span`/`rect`/
+  `union`/`full` 助手与 Rust `DirtyBands` 语义一致（span 粒度，非整 band）。
+- **按 band blit**：`bsp_display_blit_bands(frame, x0, x1)` 新增（保留
+  `bsp_display_blit` 全量接口）。复用既有 5120 B band 缓冲 + 每 band
+  LE→BE 交换 + 无条件等 DMA（`bcc477f` 契约）+ 入口 drain。
+- **接入**：`avatar_task` 渲染后 diff → 有变化 band 走 banded blit，
+  首帧 / 相机退出 / blit 失败强制全量；相机预览帧仍全量（`app_camera`
+  未动）。shadow 帧 153600 B 走 SPIRAM 优先堆分配（非内部 DRAM 静态）。
+- **可观测**：每 2 s `HW_LOGI("display", "face blit: bands=N/30 ...")` +
+  `/health` 新增 `display_blit{bands,bytes,us,full}`。
+- **测试**：`tests/test_face_dirty.c`（主机端，真实渲染帧 diff 对比暴力
+  扫描；眨眼仅眼 band、静态零、清回背景 union、palette 全 dirty、blit
+  失败后全量）+ Rust `DirtyBands` 单测镜像。接入 `run_host_tests.sh`。
+- 构建：`./build.sh build` 通过。主机测试全绿（face 102 金样不变 +
+  face_dirty 新增 + 其余全套）。
+- 待设备：烧录后核对表情无错位、`/health` 的 `display_blit.bands`
+  在静态表情下远小于 30、`hwlog` 中 `display` 行可见。
+
+
 ### 6.3 仍待实现
 
 - **P3d 视觉**：剩余为桌面 permission/render 的设备端观察（6.2r 待设备）

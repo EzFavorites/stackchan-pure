@@ -5,6 +5,7 @@
 #include "app_sensors.h"
 #include "app_settings.h"
 #include "bsp_cores3.h"
+#include "face_dirty.h"
 
 #include <esp_log.h>
 #include <esp_timer.h>
@@ -34,6 +35,12 @@ av_state_t s;
 SemaphoreHandle_t s_lock;
 static TaskHandle_t s_task;
 uint16_t *s_frame;
+uint16_t *s_prev_frame;
+/* Per-band dirty tracking for the face blit. Owned here; the render task
+ * reads/writes it (single writer), health reads the stats. */
+face_dirty_state_t s_dirty;
+app_avatar_blit_stats_t s_blit_stats;
+SemaphoreHandle_t s_blit_stats_lock;
 
 uint32_t now_ms(void)
 {
@@ -235,6 +242,8 @@ esp_err_t app_avatar_init(void)
     if (s_lock != NULL) return ESP_OK;
     s_lock = xSemaphoreCreateMutex();
     if (s_lock == NULL) return ESP_ERR_NO_MEM;
+    s_blit_stats_lock = xSemaphoreCreateMutex();
+    face_dirty_state_init(&s_dirty);
 
     if (s_frame == NULL) {
         s_frame = (uint16_t *)heap_caps_malloc(
@@ -246,6 +255,20 @@ esp_err_t app_avatar_init(void)
         }
         if (s_frame == NULL) return ESP_ERR_NO_MEM;
     }
+    /* Shadow copy of the previous frame's canvas: the per-band diff
+     * reference. SPIRAM-first like s_frame (heap, not internal DRAM
+     * static). If it cannot be allocated the render task falls back to
+     * full-frame blits (s_dirty.prev stays NULL). */
+    s_prev_frame = (uint16_t *)heap_caps_malloc(
+        FACE_CANVAS_W * FACE_CANVAS_H * sizeof(uint16_t),
+        MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (s_prev_frame == NULL) {
+        s_prev_frame = (uint16_t *)heap_caps_malloc(
+            FACE_CANVAS_W * FACE_CANVAS_H * sizeof(uint16_t), MALLOC_CAP_8BIT);
+    }
+    s_dirty.prev = s_prev_frame;
+    s_dirty.have_frame = false;
+    s_dirty.force_full = true; /* boot: the LCD holds whatever it held */
     app_face_reset();
     memset(&s, 0, sizeof(s));
     app_runtime_state_t rt;
@@ -271,6 +294,16 @@ esp_err_t app_avatar_init(void)
     ESP_LOGI(TAG, "avatar task started (palette=%s mood=%s geometry=%s)",
              s.palette, s.mood, s.geometry);
     return ESP_OK;
+}
+
+void app_avatar_get_blit_stats(app_avatar_blit_stats_t *out)
+{
+    if (out == NULL) return;
+    memset(out, 0, sizeof(*out));
+    if (s_blit_stats_lock == NULL) return;
+    xSemaphoreTake(s_blit_stats_lock, portMAX_DELAY);
+    *out = s_blit_stats;
+    xSemaphoreGive(s_blit_stats_lock);
 }
 
 void app_avatar_get(app_avatar_snapshot_t *out)

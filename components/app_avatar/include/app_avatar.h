@@ -45,6 +45,20 @@ typedef struct {
     char last_reply_text[128];
 } app_avatar_snapshot_t;
 
+/* Blit-band statistics for the dirty-band blit (per-frame, last completed
+ * blit). `bands` is the count of pushed bands (30 = full frame), `bytes`
+ * the total pushed (full frame = 320*240*2 = 153600), `us` the measured
+ * blit duration. */
+typedef struct {
+    int bands;
+    int bytes;
+    int us;
+    bool full;
+} app_avatar_blit_stats_t;
+
+/// Latest dirty-band blit statistics (thread-safe).
+void app_avatar_get_blit_stats(app_avatar_blit_stats_t *out);
+
 /// Attention kind for perception-driven expression modifiers.
 typedef enum {
     APP_AVATAR_ATTENTION_NONE = 0,
