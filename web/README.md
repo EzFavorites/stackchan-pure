@@ -15,9 +15,10 @@ npm run typecheck      # tsc --noEmit only, no bundle
 ```
 
 The built bundle is tracked at `web/dist/index.html` so the firmware builds
-without Node. `../build.sh build` regenerates `components/app_web/web_asset.c`
-from it. Re-run `npm run build` after changing anything under `src/` and commit
-the updated `dist/index.html`.
+without Node (`dist/index.html.gz` is a build byproduct and is not tracked).
+`../build.sh build` regenerates `components/app_web/web_asset.c` from
+`dist/index.html`. Re-run `npm run build` after changing anything under `src/`
+and commit the updated `dist/index.html`.
 
 ## Firmware
 
@@ -87,6 +88,5 @@ is the firmware *speech* locale (`en` / `zh`, backed by baked PCM under
 
 `vite build` (via `vite-plugin-singlefile`) inlines JS + CSS into
 `dist/index.html`; the build script then runs `gzip -9 -k` to produce
-`dist/index.html.gz` alongside it. Both files are tracked in this repository
-so the firmware builds without Node; the Vite output path makes the bundle
-deterministic.
+`dist/index.html.gz` alongside it. Only `dist/index.html` is tracked (the
+firmware builds without Node); the gzip is a local byproduct.
