@@ -101,4 +101,17 @@ echo "== desktop protocol =="
     -lm -o "$OUT_DIR/test_desktop_protocol"
 "$OUT_DIR/test_desktop_protocol"
 
+echo "== led/settings (new behavior controls) =="
+"$CC" -std=c11 -O2 -Wall -Wextra \
+    -I"$FIRMWARE_DIR/components/app_settings/include" \
+    -I"$FIRMWARE_DIR/components/app_settings" \
+    -I"$FIRMWARE_DIR/components/app_avatar/include" \
+    -I"$TESTS_DIR/host_stubs" \
+    -DCONFIG_AUDIO_DEFAULT_VOLUME_PCT=70 \
+    "$TESTS_DIR/test_led_settings.c" \
+    "$FIRMWARE_DIR/components/app_settings/settings_ron.c" \
+    "$FIRMWARE_DIR/components/app_avatar/led_ring.c" \
+    -lm -o "$OUT_DIR/test_led_settings"
+"$OUT_DIR/test_led_settings"
+
 echo "all host tests passed"

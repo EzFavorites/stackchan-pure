@@ -48,7 +48,7 @@ beats pulling a full HTTP framework into the firmware target.
 | POST   | `/pair`          | Open ESP-NOW pairing window with hold timer         |
 | POST   | `/mood`          | Set the operator-selected energy baseline (runtime-only) |
 | POST   | `/palette`       | Pick the avatar's colour palette (skin / eye / mouth) |
-| POST   | `/behavior`      | Toggle one boolean flag in `behavior` (soliloquy / hourly chime / battery icon / toast overlay); persisted, reboot to apply |
+| POST   | `/behavior`      | Toggle one boolean flag in `behavior` (soliloquy / hourly chime / battery icon / toast overlay / led / lcd / camera-follow / servo); persisted. `servo_enabled`, `led_enabled`, `lcd_enabled` and `camera_follow_enabled` apply immediately (`reboot_required:false`); the rest reboot to apply |
 | POST   | `/dance`         | Play a JSON keyframe script (head + emotion + decorator + LED) |
 | POST   | `/motion`        | Play a named one-shot motion preset (greet/nod/shake/laugh)   |
 | POST   | `/face-geometry` | Pick a face-geometry preset (eye + mouth baseline silhouette) |
@@ -471,6 +471,31 @@ power loss leaves the old file intact.
 
 The firmware does **not** tear down Wi-Fi on save — that would drop
 the operator's HTTP session if the SSID changed. Reboot to apply.
+
+### `behavior` block
+
+`GET /settings` and `PUT /settings` carry the `behavior` block, and
+`POST /behavior` toggles one boolean of it. The new runtime controls:
+
+| Field | Type | Default | Apply | Meaning |
+|---|---|---|---|---|
+| `led_enabled` | bool | `true` | **immediate** (`reboot_required:false`) | LED ring master switch; `false` extinguishes the ring and stops every LED output (steady emotion ring, listen override, dance RGB keyframes) |
+| `led_brightness` | 0–100 | `40` | immediate | Peak ring brightness: `peak = round(pct * 255 / 100)` (40 → 102, the legacy hard-coded peak). Breath keeps a 0.6× trough, `surprised` holds a flat peak, `0` = dark. Clamped to 0–100. |
+| `lcd_enabled` | bool | `true` | **immediate** | LCD master switch; `false` kills the backlight and pauses every panel blit (avatar + camera preview). Servo / audio / network / HTTP keep running. `true` restores the backlight and forces a full redraw. |
+| `lcd_backlight` | 0–100 | `60` | immediate | Backlight percent; applied while `lcd_enabled`, stored when off and applied on re-enable. Clamped to 0–100. |
+| `camera_follow_enabled` | bool | `true` | **immediate** | Camera tracking / face-cascade drives head + gaze. `false` releases the tracking hold (head → idle), resets latch + engagement hysteresis and publishes a neutral gaze perception; preview and capture keep running. |
+
+`POST /behavior` accepts `{"field":"<name>","value":<bool>}` and
+answers `{"reboot_required":false}` for `servo_enabled`,
+`led_enabled`, `lcd_enabled` and `camera_follow_enabled` (they are
+applied by `app_core_apply_settings()` before the reply goes out);
+the remaining flags (`soliloquy_enabled`,
+`hourly_chime_enabled`, `battery_icon_enabled`,
+`toast_overlay_enabled`) are read at task spawn, so they still
+answer `{"reboot_required":true}`. The numeric fields
+(`led_brightness`, `lcd_backlight`) are set through
+`PUT /settings`, which echoes `{"reboot_required":false}` whenever
+the diff is confined to the live-applied fields.
 
 ### Crafting a config offline
 

@@ -200,6 +200,19 @@ Rust 的完整功能面还缺 3 大类：
   （UTC 整点，与 Rust 一致）、±5 s 窗口、`WakeChirp`、失败/越窗退避。
 - LED 环稳态渲染（`app_avatar.c`）：13 情绪调色板 + 6 s 呼吸包络 + `BRIGHTNESS_PEAK=102` +
   Listening teal + Startled 峰值；Dance 关键帧 RGB 覆盖优先。
+- **5 个新持久化控制**（`behavior:` 块，默认值与旧行为一致）：`led_enabled`（bool，默认 true，LED 总开关；
+  false 立即熄灭并停所有 LED 输出）、`led_brightness`（0–100，默认 40 → peak=round(pct*255/100)=102 复现现状，
+  呼吸谷值保留 0.6×peak，surprised 恒峰值，作用于稳态/listen/dance RGB）、`lcd_enabled`（bool，默认 true，
+  false 背光 0 + 暂停所有 blit，背光恢复时强制全帧重绘，不影响舵机/音频/网络/HTTP）、
+  `lcd_backlight`（0–100，默认 60 匹配 `bsp_power_set_backlight(60)`，运行期立即生效）、
+  `camera_follow_enabled`（bool，默认 true，false 时 tracker_step/latch/cascade 全部跳过且清 tracking hold 让头回 idle、
+  清 gaze perception，预览/capture 仍可用）。三 bool + servo 由 `app_core_apply_settings` 立即应用，
+  `POST /behavior` 与 `PUT /settings` 均返回 `reboot_required:false`；数值走 `PUT /settings`（clamp 0..100）。
+- **sleep LED 缺口修复**：`avatar_task` 稳态 LED 无 sleeping 门控，`app_core_sleep()` 写全 0 后 33 ms
+  又点情绪色。现 `led_visible = !sleeping && led_enabled` 统一门控稳态/dance RGB/listen（clear 幂等不受影响）；
+  `/wake` 边沿重置节流时间强制立即刷新；dance 在 sleep 中不再覆盖亮灯。
+- LED/LCD/跟随控件的纯数学抽到 `components/app_avatar/led_ring.c`（host 可测，无 FreeRTOS 依赖），
+  `tests/test_led_settings.c` 覆盖 peak 缩放、呼吸谷值比例、0% 全灭、565 打包、RON 默认值/往返/clamp。
 - OTA（`app_ota`）：SCFW 解析 + TweetNaCl Ed25519 验签（流式 SHA-512，不复制 payload）+
   `esp_ota_*` 写非活动槽 + RTC trial 标记 / 60 s 确认 / 崩溃回滚；
   `POST /firmware/update` 顺序对齐 Rust（409 → 503 disabled → 401 always-auth → 413 → 400 → 200/403/500）；
