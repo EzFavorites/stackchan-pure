@@ -1,0 +1,44 @@
+menu "StackChan C application"
+
+config APP_WIFI_SSID
+    string "Wi-Fi SSID"
+    default ""
+    help
+        Station-mode SSID used at boot. Can be overridden by NVS settings later.
+
+config APP_WIFI_PASSWORD
+    string "Wi-Fi password"
+    default ""
+    help
+        Station-mode password.
+
+config APP_WEB_TOKEN
+    string "Bearer token for write routes"
+    default ""
+    help
+        When non-empty, POST/PUT/PATCH/DELETE require Authorization: Bearer <token>.
+        The web dashboard already prompts for this token on HTTP 401.
+
+config APP_WEB_PORT
+    int "HTTP port"
+    range 1 65535
+    default 80
+
+config APP_RESCUE_PORT
+    int "Rescue HTTP port (normal mode)"
+    range 1 65535
+    default 8081
+    help
+        Always-on minimal diagnostic server (GET /health /boot/mode /tasks
+        /crash; POST /restart). Runs on its own priority-6 task so the
+        device stays reachable even if the main httpd task is blocked.
+        In Recovery mode the rescue server instead binds to APP_WEB_PORT.
+
+config AUDIO_DEFAULT_VOLUME_PCT
+    int "Default output volume (0-100)"
+    range 0 100
+    default 10
+    help
+        Kept low for first audio verification (user asked to keep it quiet).
+
+endmenu

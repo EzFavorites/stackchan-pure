@@ -1,0 +1,92 @@
+#!/usr/bin/env bash
+# Host-side unit tests for the pure C algorithms in firmware-c
+# (no device, no ESP-IDF):
+#   - face renderer golden CRCs vs Rust  (run_face_tests.sh)
+#   - WakeNet audio framing / ring       (wake_framer.c)
+#   - speech priority queue / eviction   (audio_queue.c)
+set -euo pipefail
+
+TESTS_DIR="$(cd "$(dirname "$0")" && pwd)"
+FIRMWARE_DIR="$(cd "$TESTS_DIR/.." && pwd)"
+CC="${CC:-cc}"
+OUT_DIR="${TMPDIR:-/tmp}/stackchan_host_tests"
+mkdir -p "$OUT_DIR"
+
+echo "== face golden =="
+"$TESTS_DIR/run_face_tests.sh"
+
+echo "== wake_framer =="
+"$CC" -std=c11 -O2 -Wall -Wextra \
+    -I"$FIRMWARE_DIR/components/app_wake_word" \
+    "$TESTS_DIR/test_wake_framer.c" \
+    "$FIRMWARE_DIR/components/app_wake_word/wake_framer.c" \
+    -o "$OUT_DIR/test_wake_framer"
+"$OUT_DIR/test_wake_framer"
+
+echo "== audio_queue =="
+"$CC" -std=c11 -O2 -Wall -Wextra \
+    -I"$FIRMWARE_DIR/components/app_audio/include" \
+    "$TESTS_DIR/test_audio_queue.c" \
+    "$FIRMWARE_DIR/components/app_audio/audio_queue.c" \
+    -o "$OUT_DIR/test_audio_queue"
+"$OUT_DIR/test_audio_queue"
+
+echo "== esp_now_proto =="
+"$CC" -std=c11 -O2 -Wall -Wextra \
+    -I"$FIRMWARE_DIR/components/app_esp_now/include" \
+    "$TESTS_DIR/test_esp_now_proto.c" \
+    "$FIRMWARE_DIR/components/app_esp_now/esp_now_proto.c" \
+    -lm -o "$OUT_DIR/test_esp_now_proto"
+"$OUT_DIR/test_esp_now_proto"
+
+echo "== blufi protocol =="
+"$CC" -std=c11 -O2 -Wall -Wextra     -I"$FIRMWARE_DIR/components/app_blufi/include"     "$TESTS_DIR/test_blufi.c"     "$FIRMWARE_DIR/components/app_blufi/app_blufi.c"     -o "$OUT_DIR/test_blufi"
+"$OUT_DIR/test_blufi"
+
+echo "== camera_frame =="
+"$CC" -std=c11 -O2 -Wall -Wextra \
+    -I"$FIRMWARE_DIR/components/app_camera/include" \
+    "$TESTS_DIR/test_camera_frame.c" \
+    "$FIRMWARE_DIR/components/app_camera/camera_frame.c" \
+    -o "$OUT_DIR/test_camera_frame"
+"$OUT_DIR/test_camera_frame"
+
+echo "== tracker (motion + cascade) =="
+"$CC" -std=c11 -O2 -Wall -Wextra -Wno-unused-function \
+    -I"$FIRMWARE_DIR/components/app_tracker/include" \
+    "$TESTS_DIR/test_tracker.c" \
+    "$FIRMWARE_DIR/components/app_tracker/tracker_luma.c" \
+    "$FIRMWARE_DIR/components/app_tracker/tracker_track.c" \
+    "$FIRMWARE_DIR/components/app_tracker/tracker_cascade.c" \
+    "$FIRMWARE_DIR/components/app_tracker/tracker_cascade_data.c" \
+    "$FIRMWARE_DIR/components/app_tracker/tracker_latch.c" \
+    "$FIRMWARE_DIR/components/app_tracker/tracker_engage.c" \
+    -lm -o "$OUT_DIR/test_tracker"
+"$OUT_DIR/test_tracker"
+
+echo "== desktop render =="
+"$CC" -std=c11 -O2 -Wall -Wextra \
+    -I"$FIRMWARE_DIR/components/app_desktop_ctrl/include" \
+    -I"$FIRMWARE_DIR/components/app_desktop/include" \
+    "$TESTS_DIR/test_desktop_render.c" \
+    "$FIRMWARE_DIR/components/app_desktop_ctrl/desktop_render.c" \
+    -o "$OUT_DIR/test_desktop_render"
+"$OUT_DIR/test_desktop_render"
+
+echo "== desktop permission =="
+"$CC" -std=c11 -O2 -Wall -Wextra     -I"$FIRMWARE_DIR/components/app_desktop_ctrl/include"     "$TESTS_DIR/test_desktop_permission.c"     "$FIRMWARE_DIR/components/app_desktop_ctrl/desktop_permission.c"     -o "$OUT_DIR/test_desktop_permission"
+"$OUT_DIR/test_desktop_permission"
+
+echo "== desktop queue item =="
+"$CC" -std=c11 -O2 -Wall -Wextra     -I"$FIRMWARE_DIR/components/app_desktop/include"     "$TESTS_DIR/test_desktop_queue_item.c"     -o "$OUT_DIR/test_desktop_queue_item"
+"$OUT_DIR/test_desktop_queue_item"
+
+echo "== desktop protocol =="
+"$CC" -std=c11 -O2 -Wall -Wextra -Wno-unused-function \
+    -I"$FIRMWARE_DIR/components/app_desktop/include" \
+    "$TESTS_DIR/test_desktop_protocol.c" \
+    "$FIRMWARE_DIR/components/app_desktop/stackchan_desktop_protocol.c" \
+    -lm -o "$OUT_DIR/test_desktop_protocol"
+"$OUT_DIR/test_desktop_protocol"
+
+echo "all host tests passed"

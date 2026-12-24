@@ -1,0 +1,291 @@
+#include "app_audio.h"
+#include "app_audio_debug.h"
+#include "app_avatar.h"
+#include "app_ble.h"
+#include "app_blufi_ble.h"
+#include "app_desktop_control.h"
+#include "app_boot.h"
+#include "app_camera.h"
+#include "app_core.h"
+#include "app_head.h"
+#include "app_health.h"
+#include "app_input.h"
+#include "app_ota.h"
+#include "app_mdns.h"
+#include "app_mcp.h"
+#include "app_runtime.h"
+#include "app_sensors.h"
+#include "app_settings.h"
+#include "app_sidecar.h"
+#include "app_time.h"
+#include "app_web.h"
+#include "bsp_cores3.h"
+#include "bsp_sd.h"
+#include "bsp_spi_bus.h"
+#include "app_console.h"
+#include "app_esp_now.h"
+#include "app_rescue.h"
+#include "app_wifi.h"
+#include "app_wake_word.h"
+
+#include <esp_err.h>
+#include <esp_event.h>
+#include <esp_log.h>
+#include <esp_netif.h>
+#include <freertos/FreeRTOS.h>
+#include <freertos/task.h>
+#include <nvs_flash.h>
+#include <stdlib.h>
+
+static const char *TAG = "app/main";
+
+/* Supervisor pre-reset hook: release servo holding torque before a
+ * controlled reset so a stalled head cannot keep drawing a current spike
+ * across the reset edge (bounded by the BSP UART write timeouts). */
+static void pre_reset_safe_stop(void)
+{
+    (void)bsp_servo_set_torque(false);
+}
+
+static void on_wifi_state(bool connected, const char *ip)
+{
+    /* Safe to call before app_web/app_time/app_mdns init: each of these
+     * only stores the link state and never touches hardware. */
+    app_core_set_net_state(connected, ip);
+    app_web_set_net_state(connected, ip);
+    app_time_notify_link(connected);
+    app_mdns_notify_link(connected, ip);
+    ESP_LOGI(TAG, "net state: connected=%d ip=%s", (int)connected, ip != NULL ? ip : "0.0.0.0");
+}
+
+void app_main(void)
+{
+    /* Reliability first: drain the crash latch + boot mode before any
+     * subsystem that could fault is brought up (mirrors Rust main.rs).
+     * This also arms the independent RTC hardware watchdog (RWDT). */
+    ESP_ERROR_CHECK(app_boot_init());
+    bool recovery = app_boot_is_recovery();
+
+    ESP_LOGI(TAG, "StackChan C firmware — P3b (reliability + system services)");
+
+    esp_err_t err = nvs_flash_init();
+    if (err == ESP_ERR_NVS_NO_FREE_PAGES || err == ESP_ERR_NVS_NEW_VERSION_FOUND) {
+        ESP_ERROR_CHECK(nvs_flash_erase());
+        err = nvs_flash_init();
+    }
+    ESP_ERROR_CHECK(err);
+
+    /* Initialise LWIP/tcpip stack before httpd. Without this, httpd_start
+     * hits "tcpip_send_msg_wait_sem (Invalid mbox)" when SSID is empty and
+     * the WiFi path (which used to init netif) is skipped. */
+    ESP_ERROR_CHECK(esp_netif_init());
+    ESP_ERROR_CHECK(esp_event_loop_create_default());
+
+    /* Health monitor has no hardware dependency: bring it up first so the
+     * rescue server and supervisor can use it from the earliest moment. */
+    ESP_ERROR_CHECK(app_health_init());
+
+    /* Supervisor runs from here on so the RTC hardware watchdog is fed
+     * through the rest of boot; staleness checks stay gated until
+     * app_boot_mark_boot_complete(). */
+    app_boot_set_pre_reset_hook(pre_reset_safe_stop);
+    err = app_boot_start_supervisor();
+    if (err != ESP_OK) ESP_LOGW(TAG, "supervisor start failed: %s", esp_err_to_name(err));
+
+    /* Reachability-first boot order:
+     *   1. rescue HTTP server (port 80 in recovery, 8081 in normal mode)
+     *   2. settings (token, WiFi/mDNS config)
+     *   3. WiFi + network watchdog
+     * Only then do audio / display / servo / sensors come up. A hang or
+     * failure in any of those can no longer take the device off the
+     * network permanently: the rescue surface is already up and the RWDT
+     * resets the chip if the main task wedges. */
+    uint16_t rescue_port = recovery ? (uint16_t)CONFIG_APP_WEB_PORT
+                                    : (uint16_t)CONFIG_APP_RESCUE_PORT;
+    err = app_rescue_start(rescue_port);
+    if (err != ESP_OK) ESP_LOGW(TAG, "rescue server init failed: %s", esp_err_to_name(err));
+
+    /* Minimal board rails + shared SPI first: SD credential loading and
+     * WiFi association depend on them. All non-fatal now (no asserts). */
+    err = bsp_i2c_init();
+    if (err != ESP_OK) ESP_LOGW(TAG, "i2c init failed: %s", esp_err_to_name(err));
+    err = bsp_power_init();
+    if (err != ESP_OK) ESP_LOGW(TAG, "power init failed: %s", esp_err_to_name(err));
+    /* CoreS3 LCD + SD share SPI3 (SCK=36, MOSI=37, MISO/DC=35). */
+    bsp_spi_bus_init();
+    if (!recovery) {
+        /* PY32 co-processor: servo-power gate (pin 0) + 12x WS2812 LED ring.
+         * Skipped in Recovery so servo power stays off. */
+        err = bsp_py32_init();
+        if (err != ESP_OK) ESP_LOGW(TAG, "py32 init failed: %s", esp_err_to_name(err));
+    }
+
+    err = app_settings_init();
+    if (err != ESP_OK) ESP_LOGW(TAG, "settings init failed: %s", esp_err_to_name(err));
+
+    app_wifi_set_state_cb(on_wifi_state);
+    bool wifi_ok = app_wifi_connect_blocking(10000);
+    app_net_watch_start();
+
+    if (recovery) {
+        /* Recovery is no longer an offline serial-only mode: the rescue
+         * server + WiFi + net watchdog stay alive so the device remains
+         * reachable while it diagnoses and (auto-recovery) retries normal
+         * boot after APP_BOOT_RECOVERY_RETRY_MS. */
+        ESP_LOGW(TAG, "recovery: network stack ready — rescue on port %u, WiFi %s (%s)",
+                 (unsigned)rescue_port, wifi_ok ? "connected" : "offline",
+                 app_wifi_ip_string());
+        app_boot_run_recovery();
+    }
+
+    /* Non-essential subsystems are non-fatal: a missing/failed peripheral
+     * must never abort the boot loop before the control plane exists. */
+    err = bsp_audio_init();
+    if (err != ESP_OK) ESP_LOGW(TAG, "audio bsp init failed: %s", esp_err_to_name(err));
+    err = app_audio_init();
+    if (err != ESP_OK) ESP_LOGW(TAG, "audio init failed: %s", esp_err_to_name(err));
+
+    /* P2b: load /sd/STACKCHAN.RON, apply persisted audio (non-fatal). */
+    err = app_settings_apply_audio();
+    if (err != ESP_OK) ESP_LOGW(TAG, "apply persisted audio failed: %s", esp_err_to_name(err));
+    err = app_audio_debug_init();
+    if (err != ESP_OK) ESP_LOGW(TAG, "audio debug init failed: %s", esp_err_to_name(err));
+
+    /* Servo trims must be in place BEFORE app_head_init(): the head task's
+     * first feedback read converts raw encoder counts to degrees using
+     * them, and booting with the compile-time defaults would make the
+     * planner anchor ~18° off on this unit (single big correction sweep). */
+    {
+        app_settings_t *hcfg = (app_settings_t *)malloc(sizeof(app_settings_t));
+        if (hcfg != NULL) {
+            if (app_settings_get(hcfg) == ESP_OK) {
+                bsp_servo_set_trims(hcfg->pan_trim_deg, hcfg->tilt_trim_deg);
+                /* Master servo switch must be known before app_head_init():
+                 * when off, init skips bsp_servo_init() entirely (no UART
+                 * driver, no torque/pose frames on the wire). */
+                app_head_set_enabled(hcfg->servo_enabled);
+            }
+            free(hcfg);
+        }
+    }
+
+    /* P3b: persist the panic snapshot drained from the RTC latch to
+     * /sd/CRASH.LOG (GET /crash surfaces it). */
+    if (app_boot_crash_pending()) {
+        const app_boot_info_t *bi = app_boot_info();
+        char logbuf[640];
+        app_boot_render_crash_log(logbuf, sizeof(logbuf));
+        if (bsp_sd_mounted()) {
+            if (bsp_sd_write_text_atomic(BSP_SD_CRASH_PATH, logbuf) == ESP_OK) {
+                ESP_LOGW(TAG, "crash recovery: wrote %s", BSP_SD_CRASH_PATH);
+            } else {
+                ESP_LOGW(TAG, "crash recovery: SD write failed; message=%s", bi->crash_message);
+            }
+        } else {
+            ESP_LOGW(TAG, "crash recovery: storage not mounted; message=%s", bi->crash_message);
+        }
+    }
+
+    /* P3b: OTA trial/rollback check. A trial image that panicked or
+     * brownout-reset rolls back to the previous slot. */
+    {
+        const app_boot_info_t *bi = app_boot_info();
+        bool crashed = bi != NULL &&
+                       (bi->crash_valid ||
+                        bi->reset_reason == ESP_RST_PANIC ||
+                        bi->reset_reason == ESP_RST_TASK_WDT ||
+                        bi->reset_reason == ESP_RST_INT_WDT ||
+                        bi->reset_reason == ESP_RST_BROWNOUT);
+        app_ota_check_boot_image(crashed);
+    }
+
+    /* P3b: BM8563 wall clock + boot-time local-time log lines. */
+    app_time_init();
+
+    /* P3a: RUNTIME.RON (palette / mood / face geometry / head offsets). */
+    err = app_runtime_init();
+    if (err != ESP_OK) ESP_LOGW(TAG, "runtime init failed: %s", esp_err_to_name(err));
+
+    /* P1 + P3a: servo + LCD are non-fatal so a panel/bus fault never takes
+     * down the control plane. LCD is initialised BEFORE SD mount because
+     * both share GPIO35/36/37 on SPI3/SPI2. */
+    err = app_head_init();
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "head init failed: %s", esp_err_to_name(err));
+        app_health_disable_channel(APP_CH_HEAD);
+    }
+    err = bsp_display_init();
+    if (err != ESP_OK) ESP_LOGW(TAG, "face init failed: %s", esp_err_to_name(err));
+    app_health_record(APP_EVENT_LIFECYCLE, "boot: bsp + audio + head + face ready");
+
+    /* P2a: sensor probing is fast; the slow BMI270 blob upload runs in the
+     * sensor task so WiFi/Web are never delayed. */
+    err = app_sensors_init();
+    if (err != ESP_OK) ESP_LOGW(TAG, "sensors init failed: %s", esp_err_to_name(err));
+
+    /* P3a: avatar state machine + render task, then control plane. */
+    err = app_avatar_init();
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "avatar init failed: %s", esp_err_to_name(err));
+        app_health_disable_channel(APP_CH_AVATAR);
+    }
+    err = app_core_init();
+    if (err != ESP_OK) ESP_LOGW(TAG, "core init failed: %s", esp_err_to_name(err));
+    err = app_sidecar_init();
+    if (err != ESP_OK) ESP_LOGW(TAG, "sidecar init failed: %s", esp_err_to_name(err));
+    /* P3d: GC0308 camera capture/preview (non-fatal when absent). */
+    err = app_camera_init();
+    if (err != ESP_OK) ESP_LOGW(TAG, "camera init failed: %s", esp_err_to_name(err));
+    err = app_wake_word_init();
+    if (err != ESP_OK) ESP_LOGW(TAG, "wake word init failed: %s", esp_err_to_name(err));
+    err = app_esp_now_init();
+    if (err != ESP_OK) ESP_LOGW(TAG, "esp-now init failed: %s", esp_err_to_name(err));
+    err = app_ble_init();
+    if (err != ESP_OK) ESP_LOGW(TAG, "ble init failed: %s", esp_err_to_name(err));
+    app_blufi_init();
+    if (err != ESP_OK) ESP_LOGW(TAG, "ble init failed: %s", esp_err_to_name(err));
+    /* Desktop command surface (status/owner/name/unpair/turn/push)
+     * consumes NUS RX via the BLE inbound callback. */
+    err = app_desktop_control_start();
+    if (err != ESP_OK) ESP_LOGW(TAG, "desktop ctrl start failed: %s", esp_err_to_name(err));
+    err = app_input_init();
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "input init failed: %s", esp_err_to_name(err));
+        app_health_disable_channel(APP_CH_INPUT);
+    }
+    err = app_web_init();
+    if (err != ESP_OK) ESP_LOGW(TAG, "web init failed: %s", esp_err_to_name(err));
+    err = app_mcp_init();
+    if (err != ESP_OK) ESP_LOGW(TAG, "mcp init failed: %s", esp_err_to_name(err));
+    err = app_console_init();
+    if (err != ESP_OK) ESP_LOGW(TAG, "console init failed: %s", esp_err_to_name(err));
+    err = app_time_start();
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "time start failed: %s", esp_err_to_name(err));
+        app_health_disable_channel(APP_CH_TIME);
+    }
+    app_ota_confirm_after_trial();
+
+    /* P3b: mDNS responder + mimic follower (_stackchan._tcp). */
+    err = app_mdns_init();
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "mdns init failed: %s", esp_err_to_name(err));
+        app_health_disable_channel(APP_CH_MDNS);
+    }
+
+    /* Control-plane guard: probes GET /health on the main server every 4 s
+     * and resets the chip if the httpd task stops answering. */
+    app_web_start_guard();
+
+    /* Boot is complete: enable the supervisor's task-staleness enforcement
+     * and stop the boot-stall timer. */
+    app_boot_mark_boot_complete();
+    app_health_record(APP_EVENT_LIFECYCLE,
+                      wifi_ok ? "boot: WiFi connected" : "boot: WiFi offline");
+
+    ESP_LOGI(TAG, "init complete; IP=%s (rescue on port %u)",
+             app_wifi_ip_string(), (unsigned)rescue_port);
+    while (1) {
+        vTaskDelay(pdMS_TO_TICKS(1000));
+    }
+}

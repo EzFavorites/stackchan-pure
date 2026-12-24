@@ -1,0 +1,15 @@
+# ESP-IDF build outputs / dependencies
+build/
+managed_components/
+.idf_components/
+sdkconfig
+sdkconfig.old
+logs/
+tools/__pycache__/
+.DS_Store
+
+# Generated at build time by build.sh (tools/gen_web_asset.py, tools/gen_assets.py)
+components/app_web/web_asset.c
+components/app_web/web_asset.h
+components/app_audio/assets/assets.c
+components/app_audio/assets/assets.h

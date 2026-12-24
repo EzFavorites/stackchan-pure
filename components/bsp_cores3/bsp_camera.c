@@ -1,0 +1,277 @@
+#include "bsp_cores3.h"
+
+#include <errno.h>
+#include <esp_cam_ctlr_dvp.h>
+#include <esp_log.h>
+#include <esp_video_device.h>
+#include <esp_video_init.h>
+#include <esp_video_ioctl.h>
+#include <fcntl.h>
+#include <linux/videodev2.h>
+#include <string.h>
+#include <sys/ioctl.h>
+#include <sys/mman.h>
+#include <sys/time.h>
+#include <unistd.h>
+
+/*
+ * GC0308 DVP camera over espressif/esp_video — the same path xiaozhi-esp32
+ * and m5stack/StackChan use on CoreS3. The sensor is configured at build time
+ * for RGB565 big-endian 320x240 @ 20 FPS (CONFIG_CAMERA_GC0308_DVP_RGB565_BE_
+ * 320X240_20FPS), so the V4L2 frame bytes already match the /sd/CAPTURE.565
+ * (rgb565be) contract — zero conversion for capture; the preview path
+ * byte-swaps into the panel's native uint16 order in app_camera.
+ *
+ * SCCB rides the existing I2C1 bus; the sensor self-clocks at 20 MHz from an
+ * on-board oscillator so XCLK/RESET/PWDN are not GPIO-routed (xiaozhi pins:
+ * CAMERA_PIN_XCLK/RESET/PWDN = GPIO_NUM_NC, SIOD/SIOC share the I2C bus).
+ */
+
+#define TAG "bsp/camera"
+
+#define CAM_BUFFER_COUNT 2
+
+static int s_fd = -1;
+static void *s_buf[CAM_BUFFER_COUNT];
+static uint32_t s_buf_len[CAM_BUFFER_COUNT];
+static int s_held = -1;
+static uint16_t s_width;
+static uint16_t s_height;
+static uint32_t s_pixfmt;
+
+bool bsp_camera_ready(void)
+{
+    return s_fd >= 0;
+}
+
+static void cleanup_partial(int fd)
+{
+    if (fd >= 0) {
+        int type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+        (void)ioctl(fd, VIDIOC_STREAMOFF, &type);
+    }
+    for (int i = 0; i < CAM_BUFFER_COUNT; ++i) {
+        if (s_buf[i] != NULL && s_buf_len[i] > 0) {
+            munmap(s_buf[i], s_buf_len[i]);
+        }
+        s_buf[i] = NULL;
+        s_buf_len[i] = 0;
+    }
+    s_held = -1;
+    if (fd >= 0) {
+        close(fd);
+    }
+}
+
+esp_err_t bsp_camera_init(void)
+{
+    if (s_fd >= 0) {
+        return ESP_OK;
+    }
+    i2c_master_bus_handle_t i2c = bsp_i2c_bus();
+    if (i2c == NULL) {
+        ESP_LOGW(TAG, "I2C bus not ready; camera unavailable");
+        return ESP_ERR_INVALID_STATE;
+    }
+
+    esp_cam_ctlr_dvp_pin_config_t dvp_pin = {
+        .data_width = CAM_CTLR_DATA_WIDTH_8,
+        .data_io = {
+            [0] = BSP_CAM_PIN_D0,
+            [1] = BSP_CAM_PIN_D1,
+            [2] = BSP_CAM_PIN_D2,
+            [3] = BSP_CAM_PIN_D3,
+            [4] = BSP_CAM_PIN_D4,
+            [5] = BSP_CAM_PIN_D5,
+            [6] = BSP_CAM_PIN_D6,
+            [7] = BSP_CAM_PIN_D7,
+        },
+        .vsync_io = BSP_CAM_PIN_VSYNC,
+        .de_io = BSP_CAM_PIN_HREF,
+        .pclk_io = BSP_CAM_PIN_PCLK,
+        .xclk_io = GPIO_NUM_NC,
+    };
+    esp_video_init_sccb_config_t sccb = {
+        .init_sccb = false,
+        .i2c_handle = i2c,
+        .freq = 100000,
+    };
+    esp_video_init_dvp_config_t dvp = {
+        .sccb_config = sccb,
+        .reset_pin = GPIO_NUM_NC,
+        .pwdn_pin = GPIO_NUM_NC,
+        .dvp_pin = dvp_pin,
+        .xclk_freq = BSP_CAM_XCLK_FREQ_HZ,
+    };
+    esp_video_init_config_t vcfg = {
+        .dvp = &dvp,
+    };
+
+    esp_err_t err = esp_video_init(&vcfg);
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "esp_video_init failed: %s", esp_err_to_name(err));
+        return err;
+    }
+
+    int fd = open(ESP_VIDEO_DVP_DEVICE_NAME, O_RDWR);
+    if (fd < 0) {
+        ESP_LOGW(TAG, "open %s failed: errno=%d", ESP_VIDEO_DVP_DEVICE_NAME, errno);
+        return ESP_FAIL;
+    }
+
+    struct v4l2_format fmt;
+    memset(&fmt, 0, sizeof(fmt));
+    fmt.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+    if (ioctl(fd, VIDIOC_G_FMT, &fmt) != 0) {
+        ESP_LOGW(TAG, "VIDIOC_G_FMT failed: errno=%d", errno);
+        cleanup_partial(fd);
+        return ESP_FAIL;
+    }
+    ESP_LOGI(TAG, "sensor default: %ux%u pixfmt=0x%08x",
+             (unsigned)fmt.fmt.pix.width, (unsigned)fmt.fmt.pix.height,
+             (unsigned)fmt.fmt.pix.pixelformat);
+
+    /* Request the RGB565 big-endian QVGA format the board config selects
+     * by default (GC0308 format index 5). If the driver refuses, keep the
+     * sensor default and let the caller check pixfmt. */
+    struct v4l2_format set;
+    memset(&set, 0, sizeof(set));
+    set.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+    set.fmt.pix.width = BSP_CAMERA_WIDTH;
+    set.fmt.pix.height = BSP_CAMERA_HEIGHT;
+    set.fmt.pix.pixelformat = V4L2_PIX_FMT_RGB565X;
+    if (ioctl(fd, VIDIOC_S_FMT, &set) == 0) {
+        fmt = set;
+    } else {
+        ESP_LOGW(TAG, "VIDIOC_S_FMT rgb565be failed (errno=%d); using sensor default",
+                 errno);
+    }
+    /* Bound DQBUF so a stalled sensor cannot block the camera task forever;
+     * `bsp_camera_fetch` returns an error and the caller retries/logs. */
+    struct timeval dq_timeout = { .tv_sec = 1, .tv_usec = 0 };
+    if (ioctl(fd, VIDIOC_S_DQBUF_TIMEOUT, &dq_timeout) != 0) {
+        ESP_LOGW(TAG, "VIDIOC_S_DQBUF_TIMEOUT failed: errno=%d", errno);
+    }
+
+    s_width = (uint16_t)fmt.fmt.pix.width;
+    s_height = (uint16_t)fmt.fmt.pix.height;
+    s_pixfmt = fmt.fmt.pix.pixelformat;
+
+    if (s_width != BSP_CAMERA_WIDTH || s_height != BSP_CAMERA_HEIGHT ||
+        s_pixfmt != V4L2_PIX_FMT_RGB565X) {
+        ESP_LOGW(TAG, "unexpected camera format %ux%u pixfmt=0x%08x (want %ux%u RGB565_BE)",
+                 (unsigned)s_width, (unsigned)s_height, (unsigned)s_pixfmt,
+                 (unsigned)BSP_CAMERA_WIDTH, (unsigned)BSP_CAMERA_HEIGHT);
+        cleanup_partial(fd);
+        return ESP_ERR_NOT_SUPPORTED;
+    }
+
+    struct v4l2_requestbuffers req;
+    memset(&req, 0, sizeof(req));
+    req.count = CAM_BUFFER_COUNT;
+    req.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+    req.memory = V4L2_MEMORY_MMAP;
+    if (ioctl(fd, VIDIOC_REQBUFS, &req) != 0 || req.count < 1) {
+        ESP_LOGW(TAG, "VIDIOC_REQBUFS failed");
+        cleanup_partial(fd);
+        return ESP_FAIL;
+    }
+    if (req.count > CAM_BUFFER_COUNT) {
+        req.count = CAM_BUFFER_COUNT;
+    }
+
+    for (uint32_t i = 0; i < req.count; ++i) {
+        struct v4l2_buffer buf;
+        memset(&buf, 0, sizeof(buf));
+        buf.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+        buf.memory = V4L2_MEMORY_MMAP;
+        buf.index = i;
+        if (ioctl(fd, VIDIOC_QUERYBUF, &buf) != 0) {
+            ESP_LOGW(TAG, "VIDIOC_QUERYBUF %u failed", (unsigned)i);
+            cleanup_partial(fd);
+            return ESP_FAIL;
+        }
+        void *start = mmap(NULL, buf.length, PROT_READ | PROT_WRITE, MAP_SHARED,
+                           fd, buf.m.offset);
+        if (start == MAP_FAILED) {
+            ESP_LOGW(TAG, "mmap %u failed: errno=%d", (unsigned)i, errno);
+            cleanup_partial(fd);
+            return ESP_FAIL;
+        }
+        s_buf[i] = start;
+        s_buf_len[i] = buf.length;
+        if (ioctl(fd, VIDIOC_QBUF, &buf) != 0) {
+            ESP_LOGW(TAG, "VIDIOC_QBUF %u failed", (unsigned)i);
+            cleanup_partial(fd);
+            return ESP_FAIL;
+        }
+    }
+
+    int type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+    if (ioctl(fd, VIDIOC_STREAMON, &type) != 0) {
+        ESP_LOGW(TAG, "VIDIOC_STREAMON failed: errno=%d", errno);
+        cleanup_partial(fd);
+        return ESP_FAIL;
+    }
+
+    s_fd = fd;
+    ESP_LOGI(TAG, "GC0308 DVP streaming %ux%u pixfmt=0x%08x (%u buffers)",
+             (unsigned)s_width, (unsigned)s_height, (unsigned)s_pixfmt,
+             (unsigned)req.count);
+    return ESP_OK;
+}
+
+esp_err_t bsp_camera_fetch(const uint8_t **data, size_t *len,
+                           uint16_t *width, uint16_t *height, uint32_t *pixfmt)
+{
+    if (s_fd < 0) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    if (data == NULL || len == NULL) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    for (;;) {
+        struct v4l2_buffer buf;
+        memset(&buf, 0, sizeof(buf));
+        buf.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+        buf.memory = V4L2_MEMORY_MMAP;
+        if (ioctl(s_fd, VIDIOC_DQBUF, &buf) != 0) {
+            return ESP_FAIL;
+        }
+        if (buf.index >= CAM_BUFFER_COUNT || s_buf[buf.index] == NULL) {
+            return ESP_FAIL;
+        }
+        bool done = (buf.flags & V4L2_BUF_FLAG_DONE) != 0;
+        bool error = (buf.flags & V4L2_BUF_FLAG_ERROR) != 0;
+        if (!done || error) {
+            /* Skip malformed frames but always re-queue the buffer. */
+            (void)ioctl(s_fd, VIDIOC_QBUF, &buf);
+            continue;
+        }
+        uint32_t n = buf.bytesused != 0 ? buf.bytesused : s_buf_len[buf.index];
+        if (n > s_buf_len[buf.index]) {
+            n = s_buf_len[buf.index];
+        }
+        s_held = (int)buf.index;
+        *data = (const uint8_t *)s_buf[buf.index];
+        *len = n;
+        if (width != NULL) *width = s_width;
+        if (height != NULL) *height = s_height;
+        if (pixfmt != NULL) *pixfmt = s_pixfmt;
+        return ESP_OK;
+    }
+}
+
+esp_err_t bsp_camera_release(void)
+{
+    if (s_fd < 0 || s_held < 0) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    struct v4l2_buffer buf;
+    memset(&buf, 0, sizeof(buf));
+    buf.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+    buf.memory = V4L2_MEMORY_MMAP;
+    buf.index = (uint32_t)s_held;
+    s_held = -1;
+    return ioctl(s_fd, VIDIOC_QBUF, &buf) == 0 ? ESP_OK : ESP_FAIL;
+}

@@ -1,0 +1,78 @@
+#include "camera_frame.h"
+
+#include <stdio.h>
+#include <stdint.h>
+#include <string.h>
+
+static int failures = 0;
+
+static void check(int cond, const char *what)
+{
+    if (!cond) {
+        printf("FAIL: %s\n", what);
+        failures++;
+    }
+}
+
+static void test_frame_constants(void)
+{
+    check(CAMERA_FRAME_WIDTH == 320, "frame width 320");
+    check(CAMERA_FRAME_HEIGHT == 240, "frame height 240");
+    check(CAMERA_FRAME_PIXELS == 320u * 240u, "pixels 76800");
+    check(CAMERA_FRAME_BYTES == 320u * 240u * 2u, "bytes 153600");
+}
+
+static void test_be_to_native_known_colors(void)
+{
+    /* RGB565 big-endian bytes: red F8 00, green 07 E0, blue 00 1F, white FF FF. */
+    const uint8_t src[] = {0xF8, 0x00, 0x07, 0xE0, 0x00, 0x1F, 0xFF, 0xFF, 0x12, 0x34};
+    uint16_t dst[5] = {0};
+    camera_frame_be_to_native(src, dst, 5);
+    check(dst[0] == 0xF800, "red -> 0xF800");
+    check(dst[1] == 0x07E0, "green -> 0x07E0");
+    check(dst[2] == 0x001F, "blue -> 0x001F");
+    check(dst[3] == 0xFFFF, "white -> 0xFFFF");
+    check(dst[4] == 0x1234, "high byte becomes the high half");
+}
+
+static void test_be_to_native_full_frame(void)
+{
+    static uint8_t src[CAMERA_FRAME_BYTES];
+    static uint16_t dst[CAMERA_FRAME_PIXELS];
+    for (size_t i = 0; i < CAMERA_FRAME_PIXELS; ++i) {
+        src[i * 2] = (uint8_t)((i * 7u + 3u) & 0xFFu);
+        src[i * 2 + 1] = (uint8_t)((i * 13u + 5u) & 0xFFu);
+    }
+    camera_frame_be_to_native(src, dst, CAMERA_FRAME_PIXELS);
+    int ok = 1;
+    for (size_t i = 0; i < CAMERA_FRAME_PIXELS; ++i) {
+        uint16_t expect = (uint16_t)(((uint16_t)src[i * 2] << 8) | src[i * 2 + 1]);
+        if (dst[i] != expect) { ok = 0; break; }
+    }
+    check(ok, "full QVGA frame byte-swapped in order");
+}
+
+static void test_null_safe(void)
+{
+    uint8_t src[2] = {0, 0};
+    uint16_t dst[1] = {0};
+    camera_frame_be_to_native(NULL, dst, 1);
+    camera_frame_be_to_native(src, NULL, 1);
+    camera_frame_be_to_native(src, dst, 0);
+    check(dst[0] == 0, "zero-pixel call writes nothing");
+}
+
+int main(void)
+{
+    printf("camera_frame host tests\n");
+    test_frame_constants();
+    test_be_to_native_known_colors();
+    test_be_to_native_full_frame();
+    test_null_safe();
+    if (failures == 0) {
+        printf("PASS: all camera_frame tests\n");
+        return 0;
+    }
+    printf("%d failure(s)\n", failures);
+    return 1;
+}

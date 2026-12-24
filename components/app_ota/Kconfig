@@ -1,0 +1,12 @@
+menu "StackChan OTA"
+
+    config APP_OTA_PUBLIC_KEY
+        string "Ed25519 OTA public key (64 hex chars; empty disables OTA)"
+        default ""
+        help
+            Build-time Ed25519 public key used to verify SCFW OTA images on
+            POST /firmware/update. When empty, OTA is compiled out and the
+            route answers 503 Service Unavailable (mirrors the Rust
+            firmware's STACKCHAN_OTA_PUBLIC_KEY environment variable).
+
+endmenu

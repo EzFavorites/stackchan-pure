@@ -1,0 +1,13 @@
+stackchan-pure is licensed under either of
+
+  Apache License, Version 2.0 (see LICENSE-APACHE or
+    https://www.apache.org/licenses/LICENSE-2.0)
+  MIT License (see LICENSE-MIT or
+    https://opensource.org/licenses/MIT)
+
+at your option.
+
+This project is a C/ESP-IDF rewrite inspired by andymai/stackchan-kai
+(https://github.com/andymai/stackchan-kai), which is licensed under the
+same terms; parts of the web dashboard, face renderer, HTTP/MCP contract
+and host-side golden tests were migrated from it.

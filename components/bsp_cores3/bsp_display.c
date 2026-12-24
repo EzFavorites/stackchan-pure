@@ -1,0 +1,204 @@
+#include "bsp_cores3.h"
+
+#include <driver/spi_master.h>
+#include <esp_lcd_ili9341.h>
+#include <esp_lcd_panel_io.h>
+#include <esp_lcd_panel_ops.h>
+#include <esp_log.h>
+#include <esp_timer.h>
+#include <freertos/FreeRTOS.h>
+#include <freertos/semphr.h>
+#include <freertos/task.h>
+#include <string.h>
+
+
+/*
+ * CoreS3 LCD BSP: panel init + full-frame RGB565 blit.
+ * All avatar composition / memory allocation lives in app_face / app_avatar;
+ * this file only drives the ILI9342 panel over SPI.
+ */
+
+#include "bsp_spi_bus.h"
+
+static const char *TAG = "bsp/display";
+
+typedef struct {
+    uint8_t command;
+    uint8_t data[15];
+    uint8_t data_size;
+    uint16_t delay_ms;
+} lcd_init_cmd_t;
+
+/* ILI9342E panel init sequence (StackChan HAL kIli9342eInitCommands). */
+static const lcd_init_cmd_t s_ili9342e_cmds[] = {
+    {0xDD, {0x01}, 1, 0},
+    {0x3A, {0x55}, 1, 0},
+    {0x21, {}, 0, 0},
+    {0x36, {0x08}, 1, 0},
+    {0xD5, {0x00}, 1, 0},
+    {0xB1, {0x22}, 1, 0},
+    {0xC8, {0x38}, 1, 0},
+    {0xCB, {0x1C}, 1, 0},
+    {0xC9, {0x1A}, 1, 0},
+    {0xCA, {0x1A}, 1, 0},
+    {0xB7, {0x5A, 0x41, 0x11, 0x19}, 4, 0},
+    {0xE4, {0x04, 0x08, 0x11, 0x06, 0x12, 0x07, 0x3A, 0x76, 0x47, 0x07, 0x0F, 0x0A, 0x11, 0x19, 0x05}, 15, 0},
+    {0xE5, {0x02, 0x03, 0x07, 0x06, 0x12, 0x07, 0x36, 0x5F, 0x48, 0x06, 0x10, 0x0C, 0x16, 0x14, 0x09}, 15, 0},
+    {0x11, {}, 0, 120},
+    {0x29, {}, 0, 120},
+};
+
+static esp_lcd_panel_io_handle_t s_panel_io;
+static esp_lcd_panel_handle_t s_panel;
+static SemaphoreHandle_t s_lock;
+
+
+/* --- AW9523 / FT6336 helpers (I2C1, addrs 0x58 and 0x38) -------------- */
+static esp_err_t i2c_add(uint8_t addr, i2c_master_dev_handle_t *dev)
+{
+    i2c_device_config_t cfg = {
+        .dev_addr_length = I2C_ADDR_BIT_LEN_7,
+        .device_address = addr,
+        .scl_speed_hz = 100000,
+    };
+    return i2c_master_bus_add_device(bsp_i2c_bus(), &cfg, dev);
+}
+
+static esp_err_t aw9523_reset_lcd(void)
+{
+    i2c_master_dev_handle_t aw = NULL;
+    esp_err_t err = i2c_add(BSP_AW9523_ADDR, &aw);
+    if (err != ESP_OK) return err;
+    uint8_t low[] = {0x03, 0b10000001};   /* P1_1 low  */
+    uint8_t high[] = {0x03, 0b10000011};  /* P1_1 high */
+    err = i2c_master_transmit(aw, low, sizeof(low), pdMS_TO_TICKS(100));
+    vTaskDelay(pdMS_TO_TICKS(20));
+    if (err == ESP_OK) {
+        err = i2c_master_transmit(aw, high, sizeof(high), pdMS_TO_TICKS(100));
+    }
+    vTaskDelay(pdMS_TO_TICKS(10));
+    return err;
+}
+
+/* FT6336 firmware/vendor detection picks ILI9342E vs ILI9342C init. */
+static bool is_ili9342e(void)
+{
+    i2c_master_dev_handle_t ft = NULL;
+    if (i2c_add(0x38, &ft) != ESP_OK) {
+        return false;
+    }
+    const uint8_t work_mode[] = {0x00, 0x00};
+    uint8_t info[6] = {0};
+    esp_err_t err = i2c_master_transmit(ft, work_mode, sizeof(work_mode), pdMS_TO_TICKS(100));
+    if (err == ESP_OK) {
+        const uint8_t reg = 0xA3;
+        err = i2c_master_transmit_receive(ft, &reg, 1, info, sizeof(info), pdMS_TO_TICKS(100));
+    }
+    return err == ESP_OK && info[0] != 0 && info[5] != 0 &&
+           info[3] == 0x12 && info[5] == 0x11;
+}
+
+/* ------------------------------------------------------------------ */
+/* Public init                                                          */
+/* ------------------------------------------------------------------ */
+esp_err_t bsp_display_init(void)
+{
+    if (s_panel != NULL) {
+        return ESP_OK;
+    }
+    /* SPI3 bus is shared with the SD card (SCK=36, MOSI=37, MISO/DC=35);
+     * bsp_spi_bus_init owns the single bus initialisation. */
+    bsp_spi_bus_init();
+    esp_err_t err = ESP_OK;
+
+    esp_lcd_panel_io_spi_config_t io_config = {
+        .cs_gpio_num = BSP_LCD_SPI_CS,
+        .dc_gpio_num = BSP_LCD_SPI_DC,
+        .spi_mode = 2,
+        .pclk_hz = 40 * 1000 * 1000,
+        .trans_queue_depth = 10,
+        .lcd_cmd_bits = 8,
+        .lcd_param_bits = 8,
+    };
+    err = esp_lcd_new_panel_io_spi(SPI3_HOST, &io_config, &s_panel_io);
+    if (err != ESP_OK) return err;
+
+    esp_lcd_panel_dev_config_t panel_config = {
+        .reset_gpio_num = GPIO_NUM_NC,
+        .rgb_ele_order = LCD_RGB_ELEMENT_ORDER_BGR,
+        .bits_per_pixel = 16,
+    };
+    err = esp_lcd_new_panel_ili9341(s_panel_io, &panel_config, &s_panel);
+    if (err != ESP_OK) return err;
+    err = esp_lcd_panel_reset(s_panel);
+    if (err != ESP_OK) return err;
+    err = aw9523_reset_lcd();
+    if (err != ESP_OK) return err;
+    err = esp_lcd_panel_init(s_panel);
+    if (err != ESP_OK) return err;
+
+    if (is_ili9342e()) {
+        ESP_LOGI(TAG, "ILI9342E detected, applying panel init sequence");
+        for (size_t i = 0; i < sizeof(s_ili9342e_cmds) / sizeof(s_ili9342e_cmds[0]); ++i) {
+            const lcd_init_cmd_t *c = &s_ili9342e_cmds[i];
+            err = esp_lcd_panel_io_tx_param(s_panel_io, c->command,
+                                            c->data_size ? c->data : NULL,
+                                            c->data_size);
+            if (err != ESP_OK) return err;
+            if (c->delay_ms) {
+                vTaskDelay(pdMS_TO_TICKS(c->delay_ms));
+            }
+        }
+    } else {
+        ESP_LOGI(TAG, "Using ILI9342C default panel init");
+    }
+
+    err = esp_lcd_panel_invert_color(s_panel, true);
+    if (err != ESP_OK) return err;
+    err = esp_lcd_panel_disp_on_off(s_panel, true);
+    if (err != ESP_OK) return err;
+    err = bsp_power_set_backlight(60);
+    if (err != ESP_OK) return err;
+    bsp_spi_bus_lcd_mode();
+
+    s_lock = xSemaphoreCreateMutex();
+    if (s_lock == NULL) {
+        return ESP_ERR_NO_MEM;
+    }
+    ESP_LOGI(TAG, "ILI9342 display ready (%dx%d)", BSP_LCD_WIDTH, BSP_LCD_HEIGHT);
+    return ESP_OK;
+}
+
+/* ------------------------------------------------------------------ */
+/* Full frame blit                                                      */
+/* ------------------------------------------------------------------ */
+esp_err_t bsp_display_blit(const uint16_t *frame)
+{
+    if (s_panel == NULL || s_lock == NULL) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    if (frame == NULL) return ESP_ERR_INVALID_ARG;
+
+    enum { BAND = 8 };
+    static uint16_t band[BSP_LCD_WIDTH * BAND];
+
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    bsp_spi_bus_lock();
+    bsp_spi_bus_lcd_mode();
+    for (int y0 = 0; y0 < BSP_LCD_HEIGHT; y0 += BAND) {
+        int rows = BSP_LCD_HEIGHT - y0 < BAND ? BSP_LCD_HEIGHT - y0 : BAND;
+        memcpy(band, frame + (size_t)y0 * BSP_LCD_WIDTH,
+               (size_t)rows * BSP_LCD_WIDTH * sizeof(uint16_t));
+        esp_err_t err = esp_lcd_panel_draw_bitmap(s_panel, 0, y0, BSP_LCD_WIDTH,
+                                                  y0 + rows, band);
+        if (err != ESP_OK) {
+            bsp_spi_bus_unlock();
+            xSemaphoreGive(s_lock);
+            ESP_LOGE(TAG, "draw_bitmap y=%d failed: %s", y0, esp_err_to_name(err));
+            return err;
+        }
+    }
+    bsp_spi_bus_unlock();
+    xSemaphoreGive(s_lock);
+    return ESP_OK;
+}

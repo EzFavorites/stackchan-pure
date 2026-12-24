@@ -1,0 +1,83 @@
+#!/usr/bin/env bash
+# Build the C firmware inside espressif/idf:v5.5.4.
+# Usage: ./build.sh [idf.py arguments...]
+#   ./build.sh build
+#   ./build.sh menuconfig
+#   ESP_PORT=/dev/cu.usbmodem1101 ./build.sh -p /dev/ttyUSB0 flash monitor
+set -euo pipefail
+
+IMAGE="${IDF_IMAGE:-espressif/idf:v5.5.4}"
+PROJECT_DIR="$(cd "$(dirname "$0")" && pwd)"
+
+# --- Locate Docker CLI -------------------------------------------------
+# PATH first; fall back to Kiri.app (the current engine on this Mac).
+# The old OrbStack symlinks are dead, so do not rely on ~/.orbstack/bin.
+resolve_docker() {
+    if command -v docker >/dev/null 2>&1; then
+        command -v docker
+        return
+    fi
+    local kiri="/Applications/Kiri.app/Contents/Resources/bin/docker"
+    if [ -x "$kiri" ]; then
+        echo "$kiri"
+        return
+    fi
+    echo "docker CLI not found (checked PATH and $kiri)" >&2
+    exit 1
+}
+DOCKER="$(resolve_docker)"
+
+# --- Stage the web dashboard -------------------------------------------
+# The dashboard source lives in ./web and is maintained in this repo; the
+# built single-file bundle is tracked at web/dist/index.html so the firmware
+# builds without Node. Rebuild it with: (cd web && npm ci && npm run build)
+WEB_INDEX="$PROJECT_DIR/web/dist/index.html"
+mkdir -p "$PROJECT_DIR/components/app_web"
+if [ -f "$WEB_INDEX" ]; then
+    python3 "$PROJECT_DIR/tools/gen_web_asset.py" "$WEB_INDEX" \
+        "$PROJECT_DIR/components/app_web/web_asset.h"
+else
+    echo "error: $WEB_INDEX not found; build the dashboard first:" >&2
+    echo "       (cd web && npm ci && npm run build)" >&2
+    exit 1
+fi
+
+# --- Bake PCM phrase assets --------------------------------------------
+# Baked phrases are vendored under ./assets/tts (migrated from stackchan-kai).
+ASSETS_DIR="$PROJECT_DIR/assets/tts"
+if [ -d "$ASSETS_DIR" ]; then
+    python3 "$PROJECT_DIR/tools/gen_assets.py" "$ASSETS_DIR" \
+        "$PROJECT_DIR/components/app_audio/assets"
+else
+    echo "warning: $ASSETS_DIR not found; playback asset table will be empty" >&2
+    python3 "$PROJECT_DIR/tools/gen_assets.py" "$PROJECT_DIR/components/app_audio/.empty_assets" \
+        "$PROJECT_DIR/components/app_audio/assets" || true
+fi
+
+# --- Tracker cascade data ----------------------------------------------
+# The C table components/app_tracker/tracker_cascade_data.c is checked in.
+# If a cascade_data.rs source is dropped at assets/cascade_data.rs, it is
+# regenerated on build; otherwise the checked-in table is used as-is.
+CASCADE_RS="$PROJECT_DIR/assets/cascade_data.rs"
+if [ -f "$CASCADE_RS" ]; then
+    python3 "$PROJECT_DIR/tools/gen_cascade_data.py" "$CASCADE_RS" \
+        "$PROJECT_DIR/components/app_tracker"
+fi
+
+# --- Persistent component cache ----------------------------------------
+mkdir -p "$PROJECT_DIR/.idf_components"
+
+# --- Optional serial device passthrough --------------------------------
+DEV_ARGS=()
+if [ -n "${ESP_PORT:-}" ]; then
+    DEV_ARGS+=(--device "$ESP_PORT:/dev/ttyUSB0")
+fi
+
+exec "$DOCKER" run --rm -i \
+    ${DEV_ARGS[@]+"${DEV_ARGS[@]}"} \
+    -v "$PROJECT_DIR:/project" \
+    -v "$PROJECT_DIR/.idf_components:/root/.cache/idf_components" \
+    -w /project \
+    -e IDF_COMPONENT_CACHE_PATH=/root/.cache/idf_components \
+    "$IMAGE" \
+    idf.py "$@"

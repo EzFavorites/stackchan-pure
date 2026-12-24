@@ -1,0 +1,247 @@
+/*
+ * ESP-SR WakeNet wake word (C port of crates/stackchan-firmware/src/wake_word.rs).
+ *
+ * Upstream references (the Rust wake-word chain never ran; this is ported
+ * from xiaozhi-esp32's EspWakeWord, which is the same shape the official
+ * m5stack/StackChan firmware builds):
+ *
+ *   - model registry:   esp_srmodel_init("model") + esp_srmodel_filter()
+ *                       (esp-sr src/model_path.c, mmap path)
+ *   - detector:         esp_wn_handle_from_name() -> create(DET_MODE_90)
+ *                       -> get_samp_chunksize() -> detect()
+ *   - framing:          wake_framer_t (wake_framer.h) — accumulate the
+ *                       320-sample/20 ms mic frames into 512-sample/32 ms
+ *                       WakeNet chunks; the vendor FFT path behind
+ *                       detect() requires 16-byte alignment.
+ *
+ * The RX callback only copies frames into a bounded ring; the detector runs
+ * on the wake task, as in xiaozhi (its WakeWord::Feed runs on the audio
+ * engine task, not the codec RX task). Keeping the ~1-3 ms per-chunk
+ * wn9 detect off the codec RX task avoids starving the blocking
+ * esp_codec_dev_read() that the callback's producer is feeding.
+ *
+ * Gating ("listen only while silent") mirrors the Rust task: skip detection
+ * while our own clip plays through the speaker (plus a 150 ms tail the mic
+ * still picks up) and while sleep mode is active. `framer.reset()` on a
+ * gate drops any partial chunk so pre/post-gate audio is never stitched.
+ *
+ * A detection fires the same operator path a `POST /listen` uses
+ * (app_core_listen(POST_WAKE_CAPTURE_MS)), so wake word and manual listen
+ * converge on one capture + sidecar pipeline.
+ */
+
+#include "app_wake_word.h"
+
+#include <esp_log.h>
+#include <esp_timer.h>
+#include <esp_wn_iface.h>   /* esp_wn_iface_t, wakenet_state_t, det_mode_t */
+#include <esp_wn_models.h>  /* esp_wn_handle_from_name, ESP_WN_PREFIX */
+#include <model_path.h>     /* srmodel_list_t, esp_srmodel_init/_filter/_exists */
+#include <freertos/FreeRTOS.h>
+#include <freertos/portmacro.h>
+#include <freertos/task.h>
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#include "app_audio.h"
+#include "app_avatar.h"
+#include "app_core.h"
+#include "app_settings.h"
+#include "wake_framer.h"
+
+#define TAG "wake_word"
+
+/* Model registry partition label (xiaozhi uses "model"). */
+#define SRMODEL_PARTITION "model"
+
+/* Mic frame the audio RX task delivers (16 kHz mono, 20 ms). */
+#define WAKE_FRAME_SAMPLES 320
+/* Frames held before the oldest are dropped; bounds the ring at ~5 KiB. */
+#define WAKE_RING_FRAMES 8
+
+/* Listen window opened after a wake fire (Rust POST_WAKE_CAPTURE_MS). */
+#define POST_WAKE_CAPTURE_MS 4000u
+/* Cooldown: capture + 1 s so a real utterance doesn't re-fire mid-window. */
+#define POST_WAKE_COOLDOWN_MS (POST_WAKE_CAPTURE_MS + 1000u)
+
+/* Default model when behavior.wake_word_model is empty. */
+#define DEFAULT_WAKE_MODEL "wn9_hiesp"
+
+/* Poll period of the wake task: one drain per 10 ms keeps detection within
+ * half a frame period of real time without burning CPU. */
+#define WAKE_POLL_MS 10u
+
+/* Default model when behavior.wake_word_model is empty. */
+typedef struct {
+    const esp_wn_iface_t *iface;
+    model_iface_data_t *model;
+    wake_framer_t framer;
+    int16_t ring_buf[WAKE_RING_FRAMES * WAKE_FRAME_SAMPLES];
+    wake_ring_t ring;
+    portMUX_TYPE ring_lock;
+    bool running;
+    bool detected;
+    uint32_t next_fire_ms;
+    uint32_t channel_verified;
+    uint32_t gated;
+    uint32_t detect_chunks;
+    uint64_t detect_us;
+} wake_state_t;
+
+static wake_state_t s_wake = {
+    .ring_lock = portMUX_INITIALIZER_UNLOCKED,
+};
+static TaskHandle_t s_task;
+
+static uint32_t now_ms(void)
+{
+    return (uint32_t)(esp_timer_get_time() / 1000);
+}
+
+/* Runs on the audio RX task (must stay short / non-blocking). */
+static void on_frame(const int16_t *samples, size_t count, void *ctx)
+{
+    wake_state_t *w = (wake_state_t *)ctx;
+    if (w == NULL || !w->running) return;
+
+    /* Gate: skip detection while our own clip plays (plus the tail the mic
+     * still picks up) and while sleeping. The ring is flushed and the
+     * framer resets, so pre/post-gate audio is never stitched. */
+    if (app_audio_tx_gate_active() || app_avatar_is_sleeping()) {
+        w->gated++;
+        taskENTER_CRITICAL(&w->ring_lock);
+        w->ring.len = 0;
+        taskEXIT_CRITICAL(&w->ring_lock);
+        wake_framer_reset(&w->framer);
+        return;
+    }
+
+    taskENTER_CRITICAL(&w->ring_lock);
+    wake_ring_push(&w->ring, samples, count);
+    taskEXIT_CRITICAL(&w->ring_lock);
+}
+
+static void on_chunk(int16_t *chunk, void *ctx)
+{
+    wake_state_t *w = (wake_state_t *)ctx;
+    uint32_t t0 = now_ms();
+    wakenet_state_t r = w->iface->detect(w->model, chunk);
+    w->detect_us += now_ms() - t0;
+    w->detect_chunks++;
+    if (r == WAKENET_CHANNEL_VERIFIED) {
+        w->channel_verified++;
+    } else if (r == WAKENET_DETECTED) {
+        w->detected = true;
+        ESP_LOGI(TAG, "DETECTED (chunks=%u)", w->detect_chunks);
+    }
+}
+
+static void drain_ring(wake_state_t *w)
+{
+    int16_t scratch[WAKE_RING_FRAMES * WAKE_FRAME_SAMPLES];
+    /* Copy the oldest buffered samples out from under the producer's
+     * critical section, then feed the framer (which runs WakeNet detect). */
+    taskENTER_CRITICAL(&w->ring_lock);
+    size_t n = wake_ring_drain(&w->ring, scratch, sizeof(scratch) / sizeof(int16_t));
+    taskEXIT_CRITICAL(&w->ring_lock);
+    if (n == 0) return;
+    wake_framer_push(&w->framer, scratch, n, on_chunk, w);
+}
+
+static void wake_task(void *arg)
+{
+    wake_state_t *w = (wake_state_t *)arg;
+    for (;;) {
+        vTaskDelay(pdMS_TO_TICKS(WAKE_POLL_MS));
+        if (!w->running) continue;
+        drain_ring(w);
+        if (!w->detected) continue;
+
+        uint32_t now = now_ms();
+        if ((int32_t)(now - w->next_fire_ms) < 0) {
+            continue;   /* Still inside the previous capture window. */
+        }
+        w->detected = false;
+        w->next_fire_ms = now + POST_WAKE_COOLDOWN_MS;
+        ESP_LOGI(TAG, "fired; requesting %u ms listen window",
+                 (unsigned)POST_WAKE_CAPTURE_MS);
+        app_core_listen(POST_WAKE_CAPTURE_MS);
+    }
+}
+
+static esp_err_t setup_detector(const char *model_name, wake_state_t *w)
+{
+    srmodel_list_t *models = esp_srmodel_init(SRMODEL_PARTITION);
+    if (models == NULL || models->num <= 0) {
+        ESP_LOGE(TAG, "no srmodels registry in '%s' partition", SRMODEL_PARTITION);
+        return ESP_FAIL;
+    }
+    char *name = esp_srmodel_filter(models, ESP_WN_PREFIX, NULL);
+    if (name == NULL) {
+        ESP_LOGE(TAG, "no WakeNet model found");
+        return ESP_FAIL;
+    }
+    /* Prefer the configured model when present in the registry. */
+    if (model_name != NULL && model_name[0] != '\0' &&
+        esp_srmodel_exists(models, (char *)model_name) >= 0) {
+        name = (char *)model_name;
+    }
+    w->iface = esp_wn_handle_from_name(name);
+    if (w->iface == NULL) {
+        ESP_LOGE(TAG, "no WakeNet interface for '%s'", name);
+        return ESP_FAIL;
+    }
+    w->model = w->iface->create(name, DET_MODE_90);
+    if (w->model == NULL) {
+        ESP_LOGE(TAG, "WakeNet create failed for '%s'", name);
+        return ESP_FAIL;
+    }
+    int chunk = w->iface->get_samp_chunksize(w->model);
+    int freq = w->iface->get_samp_rate(w->model);
+    if (chunk != WAKE_CHUNK_SAMPLES) {
+        ESP_LOGE(TAG, "model chunk %d != framer %d; idle", chunk,
+                 WAKE_CHUNK_SAMPLES);
+        w->iface->destroy(w->model);
+        w->model = NULL;
+        return ESP_FAIL;
+    }
+    ESP_LOGI(TAG, "wakenet ready (model=%s, freq=%d, chunk=%d)", name, freq,
+             chunk);
+    return ESP_OK;
+}
+
+esp_err_t app_wake_word_init(void)
+{
+    app_settings_t cfg;
+    if (app_settings_get(&cfg) != ESP_OK) {
+        ESP_LOGW(TAG, "settings unavailable; wake word disabled");
+        return ESP_OK;
+    }
+    if (!cfg.wake_word_enabled) {
+        ESP_LOGI(TAG, "disabled (wake_word_enabled=false); idle");
+        return ESP_OK;
+    }
+    const char *model = cfg.wake_word_model[0] ? cfg.wake_word_model
+                                               : DEFAULT_WAKE_MODEL;
+    if (setup_detector(model, &s_wake) != ESP_OK) {
+        ESP_LOGE(TAG, "wake-word setup failed; idle");
+        return ESP_OK;
+    }
+    wake_ring_init(&s_wake.ring, s_wake.ring_buf,
+                   sizeof(s_wake.ring_buf) / sizeof(int16_t));
+    if (xTaskCreate(wake_task, "wake_word", 4096, &s_wake, 4, &s_task) != pdPASS) {
+        ESP_LOGW(TAG, "task create failed; idle");
+        return ESP_OK;
+    }
+    esp_err_t err = app_audio_add_frame_listener(on_frame, &s_wake);
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "frame listener add failed (%d); idle", (int)err);
+        return ESP_OK;
+    }
+    s_wake.running = true;
+    ESP_LOGI(TAG, "running (model=%s, listen=%ums)", model,
+             (unsigned)POST_WAKE_CAPTURE_MS);
+    return ESP_OK;
+}

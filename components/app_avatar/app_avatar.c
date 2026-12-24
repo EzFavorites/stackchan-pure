@@ -1,0 +1,592 @@
+#include "avatar_internal.h"
+#include "app_head.h"
+#include "app_health.h"
+#include "app_runtime.h"
+#include "app_sensors.h"
+#include "app_settings.h"
+#include "bsp_cores3.h"
+
+#include <esp_log.h>
+#include <esp_timer.h>
+#include <freertos/FreeRTOS.h>
+#include <freertos/semphr.h>
+#include <freertos/task.h>
+#include <esp_heap_caps.h>
+#include <math.h>
+#include <stdlib.h>
+#include <string.h>
+
+/*
+ * Avatar state machine + render task. Mirrors the Rust render-task modifier
+ * stack (EmotionCycle -> StyleFromEmotion -> StyleFromMood -> Blink ->
+ * Breath -> IdleDrift -> Soliloquy -> DecoratorFromEmotion -> DancePlayer
+ * -> BubbleExpiry/DecoratorExpiry) without the modifier framework.
+ *
+ * The display renderer is a per-pixel software rasteriser: periodic redraws
+ * are capped at ~8 fps; state changes (emotion/decorator/bubble/toast/sleep)
+ * trigger an immediate frame.
+ */
+
+static const char *TAG = "app/avatar";
+
+
+av_state_t s;
+SemaphoreHandle_t s_lock;
+static TaskHandle_t s_task;
+uint16_t *s_frame;
+
+uint32_t now_ms(void)
+{
+    return (uint32_t)(esp_timer_get_time() / 1000);
+}
+
+bool due(uint32_t now, uint32_t deadline)
+{
+    return (int32_t)(now - deadline) >= 0;
+}
+
+void copy_str(char *dst, size_t cap, const char *src)
+{
+    if (src == NULL) src = "";
+    strlcpy(dst, src, cap);
+}
+
+/* ------------------------------------------------------------------ */
+/* Named motion presets (stackchan-core/src/motion.rs)                 */
+/* ------------------------------------------------------------------ */
+static const app_dance_kf_t k_motion_greet[] = {
+    {.at_ms = 0,    .has_tilt = 1, .tilt_deg = 0.0f,   .has_emotion = 1, .emotion = "happy"},
+    {.at_ms = 200,  .has_tilt = 1, .tilt_deg = -10.0f},
+    {.at_ms = 800,  .has_tilt = 1, .tilt_deg = -10.0f},
+    {.at_ms = 1100, .has_tilt = 1, .tilt_deg = 0.0f},
+};
+
+static const app_dance_kf_t k_motion_nod[] = {
+    {.at_ms = 0,   .has_tilt = 1, .tilt_deg = 0.0f},
+    {.at_ms = 180, .has_tilt = 1, .tilt_deg = 12.0f},
+    {.at_ms = 360, .has_tilt = 1, .tilt_deg = 0.0f},
+    {.at_ms = 540, .has_tilt = 1, .tilt_deg = 12.0f},
+    {.at_ms = 720, .has_tilt = 1, .tilt_deg = 0.0f},
+};
+
+static const app_dance_kf_t k_motion_shake[] = {
+    {.at_ms = 0,   .has_pan = 1, .pan_deg = 0.0f},
+    {.at_ms = 150, .has_pan = 1, .pan_deg = 15.0f},
+    {.at_ms = 300, .has_pan = 1, .pan_deg = -15.0f},
+    {.at_ms = 450, .has_pan = 1, .pan_deg = 15.0f},
+    {.at_ms = 600, .has_pan = 1, .pan_deg = -15.0f},
+    {.at_ms = 800, .has_pan = 1, .pan_deg = 0.0f},
+};
+
+static const app_dance_kf_t k_motion_laugh[] = {
+    {.at_ms = 0,   .has_tilt = 1, .tilt_deg = 0.0f, .has_emotion = 1, .emotion = "loved",
+     .has_decorator = 1, .decorator = "heart"},
+    {.at_ms = 150, .has_tilt = 1, .tilt_deg = 6.0f},
+    {.at_ms = 300, .has_tilt = 1, .tilt_deg = -3.0f},
+    {.at_ms = 450, .has_tilt = 1, .tilt_deg = 6.0f},
+    {.at_ms = 600, .has_tilt = 1, .tilt_deg = -3.0f},
+    {.at_ms = 850, .has_tilt = 1, .tilt_deg = 0.0f},
+};
+
+/* --- steady-state LED ring (stackchan-core/src/leds.rs::render_leds) --- */
+
+uint32_t led_palette_for(const char *e)
+{
+    if (strcmp(e, "neutral") == 0)   return 0xFFFFE8u;
+    if (strcmp(e, "happy") == 0)     return 0xFFB020u;
+    if (strcmp(e, "sad") == 0)       return 0x1530A0u;
+    if (strcmp(e, "sleepy") == 0)    return 0x301448u;
+    if (strcmp(e, "surprised") == 0) return 0x30E0FFu;
+    if (strcmp(e, "angry") == 0)     return 0xFF2020u;
+    if (strcmp(e, "doubt") == 0)     return 0x805090u;
+    if (strcmp(e, "boring") == 0)    return 0x505040u;
+    if (strcmp(e, "hi") == 0)        return 0xFFE040u;
+    if (strcmp(e, "loved") == 0)     return 0xFF60A0u;
+    if (strcmp(e, "curious") == 0)   return 0x40D080u;
+    if (strcmp(e, "confused") == 0)  return 0xA0A030u;
+    if (strcmp(e, "mad") == 0)       return 0xFF4010u;
+    return 0xFFFFE8u;
+}
+
+uint8_t led_breath_brightness(uint32_t now)
+{
+    uint32_t phase = now % LED_BREATH_CYCLE_MS;
+    uint32_t half = LED_BREATH_CYCLE_MS / 2;
+    uint32_t within = phase < half ? phase : (LED_BREATH_CYCLE_MS - phase);
+    uint32_t t = within * 255u / half;
+    uint32_t peak = LED_BRIGHTNESS_PEAK;
+    uint32_t trough = peak * LED_BREATH_TROUGH_NUM / LED_BREATH_TROUGH_DEN;
+    return (uint8_t)(trough + (peak - trough) * t / 255u);
+}
+
+uint16_t led_rgb_to_565(uint8_t r, uint8_t g, uint8_t b)
+{
+    return (uint16_t)((((uint16_t)(r & 0xF8)) << 8) | (((uint16_t)(g & 0xFC)) << 3) |
+                      ((uint16_t)b >> 3));
+}
+
+uint8_t led_scale_channel(uint8_t ch, uint8_t mul)
+{
+    return (uint8_t)((uint32_t)ch * (uint32_t)mul / 255u);
+}
+
+void leds_clear(void)
+{
+    uint16_t zeros[BSP_PY32_LED_COUNT] = {0};
+    bsp_py32_set_leds(zeros, BSP_PY32_LED_COUNT);
+}
+
+/* Push a steady-state LED ring frame (uniform colour, breath-dimmed). */
+void leds_push_steady(uint16_t px)
+{
+    uint16_t buf[BSP_PY32_LED_COUNT];
+    for (int i = 0; i < BSP_PY32_LED_COUNT; ++i) buf[i] = px;
+    bsp_py32_set_leds(buf, BSP_PY32_LED_COUNT);
+}
+
+void leds_set(uint8_t r, uint8_t g, uint8_t b)
+{
+    uint16_t px = (uint16_t)((((uint16_t)(r & 0xF8)) << 8) | (((uint16_t)(g & 0xFC)) << 3) |
+                             ((b & 0xF8) >> 3));
+    uint16_t buf[BSP_PY32_LED_COUNT];
+    for (int i = 0; i < BSP_PY32_LED_COUNT; ++i) buf[i] = px;
+    bsp_py32_set_leds(buf, BSP_PY32_LED_COUNT);
+}
+
+void apply_flags_locked(void)
+{
+    app_settings_t cfg;
+    if (app_settings_get(&cfg) == ESP_OK) {
+        s.soliloquy_enabled = cfg.soliloquy_enabled;
+        s.battery_icon_enabled = cfg.battery_icon_enabled;
+        s.toast_overlay_enabled = cfg.toast_overlay_enabled;
+    }
+}
+
+int av_rand_offset(uint32_t *rng, int max)
+{
+    if (max <= 0) return 0;
+    uint32_t span = (uint32_t)(max * 2 + 1);
+    uint32_t raw = face_xorshift32(rng) % span;
+    return (int)raw - max;
+}
+
+uint32_t av_next_delay_ms(uint32_t *rng)
+{
+    const uint32_t span = 6000u - 2000u + 1u;
+    return 2000u + (face_xorshift32(rng) % span);
+}
+
+uint32_t av_soliloquy_interval_ms(uint32_t *rng)
+{
+    const uint32_t span = 90000u - 30000u + 1u;
+    return 30000u + (face_xorshift32(rng) % span);
+}
+
+bool emotion_invites_heart(const char *e)
+{
+    return strcmp(e, "happy") == 0 || strcmp(e, "loved") == 0 || strcmp(e, "hi") == 0;
+}
+
+bool emotion_admits_sweat(const char *e)
+{
+    return strcmp(e, "sad") == 0 || strcmp(e, "surprised") == 0 ||
+           strcmp(e, "angry") == 0 || strcmp(e, "mad") == 0 ||
+           strcmp(e, "confused") == 0;
+}
+
+app_avatar_attention_t attention_now(const av_state_t *st)
+{
+    if (st->perception.attention != APP_AVATAR_ATTENTION_NONE) {
+        return st->perception.attention;
+    }
+    if (st->dec_thinking_active) return APP_AVATAR_ATTENTION_THINKING;
+    if (st->dec_listen_active) return APP_AVATAR_ATTENTION_LISTENING;
+    return APP_AVATAR_ATTENTION_NONE;
+}
+
+face_intent_t intent_to_face(app_avatar_intent_t intent)
+{
+    switch (intent) {
+    case APP_AVATAR_INTENT_LISTENING: return FACE_INTENT_LISTENING;
+    case APP_AVATAR_INTENT_STARTLED: return FACE_INTENT_STARTLED;
+    case APP_AVATAR_INTENT_PETTED: return FACE_INTENT_PETTED;
+    case APP_AVATAR_INTENT_PICKED_UP: return FACE_INTENT_PICKED_UP;
+    case APP_AVATAR_INTENT_SHAKEN: return FACE_INTENT_SHAKEN;
+    case APP_AVATAR_INTENT_TILTED: return FACE_INTENT_TILTED;
+    case APP_AVATAR_INTENT_IDLE:
+    default: return FACE_INTENT_IDLE;
+    }
+}
+
+/* ------------------------------------------------------------------ */
+/* Public API                                                          */
+/* ------------------------------------------------------------------ */
+void app_avatar_set_perception(const app_avatar_perception_t *perception)
+{
+    if (perception == NULL || s_lock == NULL) return;
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    s.perception = *perception;
+    xSemaphoreGive(s_lock);
+}
+
+esp_err_t app_avatar_init(void)
+{
+    if (s_lock != NULL) return ESP_OK;
+    s_lock = xSemaphoreCreateMutex();
+    if (s_lock == NULL) return ESP_ERR_NO_MEM;
+
+    if (s_frame == NULL) {
+        s_frame = (uint16_t *)heap_caps_malloc(
+            FACE_CANVAS_W * FACE_CANVAS_H * sizeof(uint16_t),
+            MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        if (s_frame == NULL) {
+            s_frame = (uint16_t *)heap_caps_malloc(
+                FACE_CANVAS_W * FACE_CANVAS_H * sizeof(uint16_t), MALLOC_CAP_8BIT);
+        }
+        if (s_frame == NULL) return ESP_ERR_NO_MEM;
+    }
+    app_face_reset();
+    memset(&s, 0, sizeof(s));
+    app_runtime_state_t rt;
+    app_runtime_get(&rt);
+    copy_str(s.palette, sizeof(s.palette), app_runtime_valid_palette(rt.palette) ? rt.palette : "default");
+    copy_str(s.mood, sizeof(s.mood), app_runtime_valid_mood(rt.mood) ? rt.mood : "neutral");
+    copy_str(s.geometry, sizeof(s.geometry),
+             app_runtime_valid_face_geometry(rt.face_geometry) ? rt.face_geometry : "default");
+    copy_str(s.emotion, sizeof(s.emotion), "neutral");
+    s.cycle_index = 0;
+    s.cycle_start = now_ms();
+    s.blink_phase_start = now_ms();
+    s.drift_rng = 0x12345678u;
+    s.micro_rng = 0xCAFEF00Du;
+    s.soliloquy_rng = 0xDEADBEEFu;
+    face_microsaccade_init(&s.microsaccade, 0xA17E5ACCu);
+    face_mouth_from_audio_init(&s.mouth_from_audio);
+    apply_flags_locked();
+
+    if (xTaskCreate(avatar_task, "app_avatar", 6144, NULL, 4, &s_task) != pdPASS) {
+        return ESP_FAIL;
+    }
+    ESP_LOGI(TAG, "avatar task started (palette=%s mood=%s geometry=%s)",
+             s.palette, s.mood, s.geometry);
+    return ESP_OK;
+}
+
+void app_avatar_get(app_avatar_snapshot_t *out)
+{
+    if (out == NULL) return;
+    memset(out, 0, sizeof(*out));
+    if (s_lock == NULL) {
+        copy_str(out->emotion, sizeof(out->emotion), "neutral");
+        copy_str(out->mood, sizeof(out->mood), "neutral");
+        copy_str(out->face_geometry, sizeof(out->face_geometry), "default");
+        copy_str(out->palette, sizeof(out->palette), "default");
+        return;
+    }
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    copy_str(out->emotion, sizeof(out->emotion), s.emotion);
+    copy_str(out->mood, sizeof(out->mood), s.mood);
+    copy_str(out->face_geometry, sizeof(out->face_geometry), s.geometry);
+    copy_str(out->palette, sizeof(out->palette), s.palette);
+    copy_str(out->decorator, sizeof(out->decorator), s.decorator);
+    out->sleeping = s.sleeping;
+    out->camera_mode = s.camera_mode;
+    out->hold_active = s.hold_active;
+    out->has_last_reply = s.reply_valid;
+    out->last_reply_ok = s.reply_ok;
+    out->last_reply_seq = s.reply_seq;
+    copy_str(out->last_reply_text, sizeof(out->last_reply_text), s.reply_text);
+    xSemaphoreGive(s_lock);
+}
+
+void app_avatar_set_emotion(const char *emotion, uint32_t hold_ms)
+{
+    if (s_lock == NULL || emotion == NULL) return;
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    s.hold_active = hold_ms > 0;
+    copy_str(s.hold_emotion, sizeof(s.hold_emotion), emotion);
+    s.hold_until = now_ms() + hold_ms;
+    xSemaphoreGive(s_lock);
+    ESP_LOGI(TAG, "emotion set '%s' hold=%ums", emotion, (unsigned)hold_ms);
+}
+
+void app_avatar_tap(void)
+{
+    if (s_lock == NULL) return;
+    uint32_t now = now_ms();
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    if (s.hold_active && due(now, s.hold_until)) s.hold_active = false;
+    const char *cur = s.hold_active ? s.hold_emotion : s.emotion;
+    const char *next = "neutral";
+    if (strcmp(cur, "neutral") == 0) next = "happy";
+    else if (strcmp(cur, "happy") == 0) next = "sleepy";
+    else if (strcmp(cur, "sleepy") == 0) next = "surprised";
+    else if (strcmp(cur, "surprised") == 0) next = "sad";
+    s.hold_active = true;
+    copy_str(s.hold_emotion, sizeof(s.hold_emotion), next);
+    s.hold_until = now + 30000u;
+    xSemaphoreGive(s_lock);
+    ESP_LOGI(TAG, "tap -> emotion '%s' hold=30000ms", next);
+}
+
+void app_avatar_set_mood(const char *mood)
+{
+    if (s_lock == NULL || !app_runtime_valid_mood(mood)) return;
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    copy_str(s.mood, sizeof(s.mood), mood);
+    xSemaphoreGive(s_lock);
+}
+
+void app_avatar_set_palette(const char *palette)
+{
+    if (s_lock == NULL || !app_runtime_valid_palette(palette)) return;
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    copy_str(s.palette, sizeof(s.palette), palette);
+    xSemaphoreGive(s_lock);
+}
+
+void app_avatar_set_geometry(const char *geometry)
+{
+    if (s_lock == NULL || !app_runtime_valid_face_geometry(geometry)) return;
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    copy_str(s.geometry, sizeof(s.geometry), geometry);
+    xSemaphoreGive(s_lock);
+}
+
+void app_avatar_set_decorator(const char *name, uint32_t hold_ms)
+{
+    if (s_lock == NULL) return;
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    if (name == NULL || name[0] == '\0' || hold_ms == 0) {
+        s.dec_explicit_active = false;
+    } else {
+        s.dec_explicit_active = true;
+        copy_str(s.dec_explicit, sizeof(s.dec_explicit), name);
+        s.dec_explicit_until = now_ms() + hold_ms;
+    }
+    xSemaphoreGive(s_lock);
+}
+
+void app_avatar_clear_decorator(void)
+{
+    app_avatar_set_decorator(NULL, 0);
+}
+
+void app_avatar_set_bubble(const char *text, uint32_t ttl_ms)
+{
+    if (s_lock == NULL) return;
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    if (text == NULL || text[0] == '\0' || ttl_ms == 0) {
+        s.bubble_active = false;
+    } else {
+        s.bubble_active = true;
+        copy_str(s.bubble, sizeof(s.bubble), text);
+        s.bubble_until = now_ms() + ttl_ms;
+    }
+    xSemaphoreGive(s_lock);
+}
+
+void app_avatar_push_toast(const char *level, const char *message)
+{
+    if (s_lock == NULL) return;
+    if (level == NULL) level = "info";
+    if (message == NULL) message = "";
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    s.toast_active = true;
+    copy_str(s.toast_level, sizeof(s.toast_level), level);
+    copy_str(s.toast_msg, sizeof(s.toast_msg), message);
+    s.toast_until = now_ms() + TOAST_TTL_MS;
+    xSemaphoreGive(s_lock);
+    ESP_LOGI(TAG, "toast [%s] %s", level, message);
+}
+
+void app_avatar_set_sleeping(bool sleeping)
+{
+    if (s_lock == NULL) return;
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    s.sleeping = sleeping;
+    xSemaphoreGive(s_lock);
+    ESP_LOGI(TAG, "sleep -> %s", sleeping ? "sleeping" : "awake");
+}
+
+bool app_avatar_is_sleeping(void)
+{
+    bool v = false;
+    if (s_lock != NULL) {
+        xSemaphoreTake(s_lock, portMAX_DELAY);
+        v = s.sleeping;
+        xSemaphoreGive(s_lock);
+    }
+    return v;
+}
+
+void app_avatar_set_camera_mode(bool enabled)
+{
+    if (s_lock == NULL) return;
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    s.camera_mode = enabled;
+    xSemaphoreGive(s_lock);
+}
+
+bool app_avatar_camera_mode(void)
+{
+    bool v = false;
+    if (s_lock != NULL) {
+        xSemaphoreTake(s_lock, portMAX_DELAY);
+        v = s.camera_mode;
+        xSemaphoreGive(s_lock);
+    }
+    return v;
+}
+
+void app_avatar_start_listen(uint32_t duration_ms)
+{
+    if (s_lock == NULL) return;
+    uint32_t now = now_ms();
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    s.dec_listen_active = true;
+    s.dec_listen_until = now + (duration_ms > 0 ? duration_ms : 3000);
+    xSemaphoreGive(s_lock);
+    ESP_LOGI(TAG, "listen window %ums", (unsigned)duration_ms);
+}
+
+void app_avatar_enter_pairing(uint32_t duration_ms)
+{
+    if (s_lock == NULL) return;
+    uint32_t now = now_ms();
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    s.dec_pairing_active = true;
+    s.dec_pairing_until = now + (duration_ms > 0 ? duration_ms : 30000);
+    xSemaphoreGive(s_lock);
+    ESP_LOGI(TAG, "pairing window %ums", (unsigned)duration_ms);
+}
+
+bool app_avatar_pairing_active(void)
+{
+    bool v = false;
+    if (s_lock != NULL) {
+        uint32_t now = now_ms();
+        xSemaphoreTake(s_lock, portMAX_DELAY);
+        v = s.dec_pairing_active && (int32_t)(s.dec_pairing_until - now) > 0;
+        xSemaphoreGive(s_lock);
+    }
+    return v;
+}
+
+void app_avatar_enter_thinking(uint32_t hold_ms)
+{
+    if (s_lock == NULL) return;
+    uint32_t now = now_ms();
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    s.dec_thinking_active = true;
+    s.dec_thinking_until = now + (hold_ms > 0 ? hold_ms : 15000);
+    xSemaphoreGive(s_lock);
+}
+
+void app_avatar_exit_thinking(void)
+{
+    if (s_lock == NULL) return;
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    s.dec_thinking_active = false;
+    xSemaphoreGive(s_lock);
+}
+
+void app_avatar_reset_holds(void)
+{
+    if (s_lock == NULL) return;
+    bool had_dance = false;
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    s.hold_active = false;
+    s.dec_explicit_active = false;
+    s.dec_emotion_active = false;
+    s.dec_thinking_active = false;
+    s.dec_listen_active = false;
+    s.dec_pairing_active = false;
+    s.bubble_active = false;
+    s.soliloquy_next = 0;
+    s.cycle_index = 0;
+    s.cycle_start = now_ms();
+    if (s.dance_active) {
+        had_dance = true;
+        free(s.dance_frames);
+        s.dance_frames = NULL;
+        s.dance_count = 0;
+        s.dance_next = 0;
+        s.dance_active = false;
+        s.d_pan_set = false;
+        s.d_tilt_set = false;
+        s.d_emo_set = false;
+        s.d_dec_set = false;
+        s.d_rgb_set = false;
+    }
+    xSemaphoreGive(s_lock);
+    app_head_reset();
+    if (had_dance) {
+        app_head_set_dance_pose(false, 0.0f, 0.0f);
+        leds_clear();
+    }
+    ESP_LOGI(TAG, "holds released");
+}
+
+void app_avatar_set_last_reply(bool ok, uint32_t seq, const char *text)
+{
+    if (s_lock == NULL) return;
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    s.reply_valid = true;
+    s.reply_ok = ok;
+    s.reply_seq = seq;
+    copy_str(s.reply_text, sizeof(s.reply_text), text ? text : "");
+    xSemaphoreGive(s_lock);
+}
+
+void app_avatar_reload_flags(void)
+{
+    if (s_lock == NULL) return;
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    apply_flags_locked();
+    xSemaphoreGive(s_lock);
+}
+
+esp_err_t app_avatar_play_dance(const app_dance_kf_t *frames, size_t count)
+{
+    if (s_lock == NULL) return ESP_ERR_INVALID_STATE;
+    if (frames == NULL || count == 0 || count > APP_DANCE_MAX_KEYFRAMES) return ESP_ERR_INVALID_ARG;
+    app_dance_kf_t *copy = malloc(count * sizeof(app_dance_kf_t));
+    if (copy == NULL) return ESP_ERR_NO_MEM;
+    memcpy(copy, frames, count * sizeof(app_dance_kf_t));
+
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    free(s.dance_frames);
+    s.dance_frames = copy;
+    s.dance_count = count;
+    s.dance_next = 0;
+    s.dance_active = true;
+    s.dance_start = now_ms();
+    s.d_pan_set = false;
+    s.d_tilt_set = false;
+    s.d_emo_set = false;
+    s.d_dec_set = false;
+    s.d_rgb_set = false;
+    xSemaphoreGive(s_lock);
+    ESP_LOGI(TAG, "dance script loaded (%u keyframes)", (unsigned)count);
+    return ESP_OK;
+}
+
+bool app_avatar_play_motion(const char *motion)
+{
+    if (motion == NULL) return false;
+    if (strcmp(motion, "greet") == 0) {
+        return app_avatar_play_dance(k_motion_greet, sizeof(k_motion_greet) / sizeof(k_motion_greet[0])) == ESP_OK;
+    }
+    if (strcmp(motion, "nod") == 0) {
+        return app_avatar_play_dance(k_motion_nod, sizeof(k_motion_nod) / sizeof(k_motion_nod[0])) == ESP_OK;
+    }
+    if (strcmp(motion, "shake") == 0) {
+        return app_avatar_play_dance(k_motion_shake, sizeof(k_motion_shake) / sizeof(k_motion_shake[0])) == ESP_OK;
+    }
+    if (strcmp(motion, "laugh") == 0) {
+        return app_avatar_play_dance(k_motion_laugh, sizeof(k_motion_laugh) / sizeof(k_motion_laugh[0])) == ESP_OK;
+    }
+    return false;
+}

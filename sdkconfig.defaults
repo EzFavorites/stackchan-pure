@@ -1,0 +1,99 @@
+# Target and flash layout
+CONFIG_IDF_TARGET="esp32s3"
+CONFIG_ESPTOOLPY_FLASHSIZE_16MB=y
+CONFIG_ESPTOOLPY_FLASHMODE_QIO=y
+CONFIG_ESPTOOLPY_FLASHFREQ_80M=y
+
+CONFIG_PARTITION_TABLE_CUSTOM=y
+CONFIG_PARTITION_TABLE_CUSTOM_FILENAME="partitions.csv"
+
+# Console on USB-Serial-JTAG (CoreS3 USB port) for interactive playback control.
+CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG=y
+CONFIG_ESP_CONSOLE_UART_DEFAULT=n
+CONFIG_ESP_CONSOLE_SECONDARY_NONE=y
+
+# RTOS / allocator
+# Match xiaozhi-esp32 and StackChan upstream: main task runs FATFS mount,
+# SsidManager/WifiManager and HTTP setup; 3584 (IDF default) overflows.
+CONFIG_ESP_MAIN_TASK_STACK_SIZE=8192
+CONFIG_ESP_SYSTEM_EVENT_TASK_STACK_SIZE=4096
+CONFIG_FREERTOS_HZ=1000
+CONFIG_COMPILER_OPTIMIZATION_PERF=y
+CONFIG_SPIRAM=y
+CONFIG_SPIRAM_MALLOC_ALWAYSINTERNAL=512
+
+# Codec interfaces used by bsp_cores3 (from espressif/esp_codec_dev)
+CONFIG_CODEC_AW88298_SUPPORT=y
+CONFIG_CODEC_ES7210_SUPPORT=y
+
+# SD config reader needs long filenames for /sd/STACKCHAN.RON.
+CONFIG_FATFS_LFN_HEAP=y
+
+# HTTP server: 3 sockets used internally + 2 SSE + 2 control + headroom.
+CONFIG_LWIP_MAX_SOCKETS=24
+CONFIG_HTTPD_MAX_REQ_HDR_LEN=1024
+CONFIG_HTTPD_MAX_URI_LEN=256
+
+# Application defaults (override in sdkconfig.defaults.local)
+CONFIG_APP_WIFI_SSID=""
+CONFIG_APP_WIFI_PASSWORD=""
+CONFIG_APP_WEB_TOKEN=""
+CONFIG_APP_WEB_PORT=80
+CONFIG_APP_RESCUE_PORT=8081
+CONFIG_AUDIO_DEFAULT_VOLUME_PCT=70
+
+CONFIG_HTTPD_WS_SUPPORT=y
+
+# Hardware task watchdog: 4 s timeout, panic → our wrapped panic
+# handler latches the crash and reboots (mirrors Rust TIMG0 WDT + recovery).
+CONFIG_ESP_TASK_WDT_PANIC=y
+CONFIG_ESP_TASK_WDT_TIMEOUT_S=4
+
+# SNTP: match Rust time.sntp_servers (up to 4 servers, 1 h resync).
+CONFIG_LWIP_SNTP_MAX_SERVERS=4
+
+# Run the panic handler from IRAM: survives flash-cache/codec faults
+# and pairs with the RWDT hardware reset backstop.
+CONFIG_ESP_PANIC_HANDLER_IRAM=y
+
+# ESP-SR WakeNet: model partition + the two models the C port ships
+# (the Rust firmware referenced wn9_hiesp / wn9_xiaotexiaote_tts2; the C
+# firmware loads the same registry via the upstream srmodels.bin packaging).
+CONFIG_MODEL_IN_FLASH=y
+CONFIG_AFE_INTERFACE_V1=y
+CONFIG_SR_WN_WN9_HIESP=y
+CONFIG_SR_WN_WN9_XIAOTEXIAOTE_TTS2=y
+
+# CoreS3 GC0308 camera: DVP RGB565 big-endian 320x240 @ 20 FPS (esp_video 2.4.1).
+# RGB565_BE matches the /sd/CAPTURE.565 (rgb565be) contract directly; the
+# preview path byte-swaps into the panel's native uint16 order.
+CONFIG_CAMERA_GC0308=y
+CONFIG_CAMERA_GC0308_DVP_RGB565_BE_320X240_20FPS=y
+CONFIG_CAMERA_GC0308_DVP_DEFAULT_FMT_RGB565_BE_320X240_20FPS=y
+# CONFIG_CAMERA_GC0308_DVP_YUV422_YUYV_640X480_16FPS is not set
+# CONFIG_CAMERA_GC0308_DVP_YUV422_320X240_20FPS is not set
+# --- BLE (NimBLE) ---
+# Added for the P3d desktop/BLE protocol block. NimBLE is the only BLE host
+# that coexists with ESP-SR + WiFi on CoreS3 in IDF 5.5.4 (xiaozhi-esp32
+# ships the same trio). Controller + host enabled; coex keeps the radio
+# shared with WiFi via the standard esp_coex task.
+CONFIG_BT_ENABLED=y
+CONFIG_BT_NIMBLE_ENABLED=y
+CONFIG_BT_CONTROLLER_ENABLED=y
+CONFIG_BT_NIMBLE_MEM_ALLOC_MODE_EXTERNAL=y
+CONFIG_BT_NIMBLE_MAX_CONNECTIONS=1
+CONFIG_BT_NIMBLE_L2CAP_MAX_CHANS=2
+CONFIG_BT_NIMBLE_MAX_SERVER_CONN=1
+CONFIG_BT_NIMBLE_NVS_PERSIST=y
+CONFIG_BT_NIMBLE_ROLE_PERIPHERAL=y
+CONFIG_BT_NIMBLE_ROLE_CENTRAL=y
+CONFIG_BT_NIMBLE_ATT_PREFERRED_MTU=512
+CONFIG_BT_NIMBLE_SM_LEGACY=y
+CONFIG_BT_NIMBLE_SM_SC=y
+CONFIG_BT_NIMBLE_MAX_OCTETS_PER_OPERATION=251
+CONFIG_BT_NIMBLE_MSYS5_MAX_BLOCKS=256
+CONFIG_BT_NIMBLE_MSYS2_MAX_BLOCKS=64
+CONFIG_BT_NIMBLE_MSYS1_MAX_BLOCKS=2
+CONFIG_BT_NIMBLE_HOST_TASK_STACK_SIZE=4096
+CONFIG_BT_NIMBLE_ENABLE_CONN_REATTEMPTS=y
+CONFIG_BT_NIMBLE_ENABLE_CONN_REATTEMPTS_PARAM_UPDATE=y

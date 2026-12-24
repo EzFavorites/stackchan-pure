@@ -1,0 +1,288 @@
+/*
+ * Camera task — GC0308 capture via esp_video (BSP wrapper in bsp_cores3).
+ *
+ * Mirrors crates/stackchan-firmware/src/camera.rs behaviour for the
+ * HTTP camera routes:
+ *   - POST /camera/capture queues a still; the next completed frame is
+ *     written raw RGB565 big-endian to /sd/CAPTURE.565 (153600 bytes).
+ *   - GET /camera/snapshot reads that file (app_web).
+ *   - camera_mode is display-only: while on, each frame is byte-swapped to
+ *     panel-native uint16 and blitted to the LCD (the avatar task skips its
+ *     own face blit in camera mode). Tracking/preview never gate capture.
+ *
+ * The stream runs continuously (20 FPS) so captures are prompt, matching
+ * upstream xiaozhi/StackChan and the Rust task. Frame processing is
+ * zero-copy for capture; only the preview path copies into a PSRAM buffer.
+ */
+
+#include "app_camera.h"
+
+#include "app_avatar.h"
+#include "app_head.h"
+#include "app_settings.h"
+#include "bsp_cores3.h"
+#include "bsp_sd.h"
+#include "camera_frame.h"
+#include "tracker_cascade.h"
+#include "tracker_engage.h"
+#include "tracker_latch.h"
+#include "tracker_track.h"
+#include <esp_heap_caps.h>
+#include <esp_log.h>
+#include <esp_timer.h>
+#include <freertos/FreeRTOS.h>
+#include <freertos/task.h>
+#include <stdio.h>
+#include <string.h>
+
+static const char *TAG = "app/camera";
+
+static TaskHandle_t s_task;
+
+static volatile bool s_available;
+static volatile bool s_capture_pending;
+
+static tracker_t s_tracker;
+static tracker_latch_t s_latch;
+static bool s_tracker_ready;
+static uint32_t s_last_step_ms;
+static bool s_latch_was_locked;
+
+/* Face cascade (Viola–Jones) overlay state. The cascade's ~80–120 ms
+ * cost is amortised across camera frames: it only starts on the
+ * CASCADE_PERIOD-th frame and then yields per slice. `s_last_face` is
+ * replayed on intervening frames so engagement hysteresis sees a stable
+ * signal across the full cadence. Mirrors camera.rs. */
+static tracker_engage_t s_engage;
+static bool s_have_pending;
+static tracker_centroid_scan_t s_pending_cascade;
+static bool s_last_face_present;
+static float s_last_face_nx;
+static float s_last_face_ny;
+static uint8_t s_cascade_phase;
+/* 96x96 ROI integral images (~122 KiB), PSRAM-resident. NULL when the
+ * allocation fails — the cascade is then skipped (tracking-only). */
+static tracker_cascade_scratch_t *s_cascade_scratch;
+
+static void save_capture(const uint8_t *data, size_t len)
+{
+    if (!bsp_sd_mounted()) {
+        ESP_LOGW(TAG, "capture skipped — no SD mounted");
+        return;
+    }
+    bsp_sd_bus_begin();
+    FILE *fp = fopen(BSP_SD_CAPTURE_PATH, "wb");
+    if (fp == NULL) {
+        bsp_sd_bus_end();
+        ESP_LOGW(TAG, "capture open %s failed", BSP_SD_CAPTURE_PATH);
+        return;
+    }
+    size_t written = fwrite(data, 1, len, fp);
+    int ferr = fclose(fp);
+    bsp_sd_bus_end();
+    if (written != len || ferr != 0) {
+        ESP_LOGW(TAG, "capture write failed (%u/%u bytes)",
+                 (unsigned)written, (unsigned)len);
+        return;
+    }
+    ESP_LOGI(TAG, "capture saved to %s (%u bytes raw RGB565 BE)",
+             BSP_SD_CAPTURE_PATH, (unsigned)len);
+}
+
+static uint32_t now_ms_cam(void)
+{
+    return (uint32_t)(esp_timer_get_time() / 1000);
+}
+
+
+/* Compose the runtime tracker config: defaults plus the operator-tunable
+ * overlay from STACKCHAN.RON (lens FOV, EMA smoothing, orientation flips).
+ * Falls back to the bare default when no SD config is loaded yet. */
+static void build_tracker_config(tracker_config_t *out)
+{
+    *out = *tracker_default_config();
+    app_settings_t cfg;
+    if (app_settings_get(&cfg) == ESP_OK) {
+        out->fov_h_deg = cfg.fov_h_deg;
+        out->fov_v_deg = cfg.fov_v_deg;
+        out->target_smoothing_alpha = cfg.target_smoothing_alpha;
+        out->flip_x = cfg.flip_x;
+        out->flip_y = cfg.flip_y;
+        ESP_LOGI(TAG, "tracker overlay applied (fov_h=%.2f fov_v=%.2f alpha=%.3f flip_x=%d flip_y=%d)",
+                 (double)cfg.fov_h_deg, (double)cfg.fov_v_deg,
+                 (double)cfg.target_smoothing_alpha, (int)cfg.flip_x,
+                 (int)cfg.flip_y);
+    } else {
+        ESP_LOGI(TAG, "tracker overlay skipped — no SD config snapshot");
+    }
+}
+
+static void camera_task(void *arg)
+{
+    (void)arg;
+    uint16_t *preview = (uint16_t *)heap_caps_malloc(
+        CAMERA_FRAME_BYTES, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (preview == NULL) {
+        preview = (uint16_t *)heap_caps_malloc(CAMERA_FRAME_BYTES, MALLOC_CAP_8BIT);
+    }
+    if (preview == NULL) {
+        ESP_LOGW(TAG, "preview buffer alloc failed (%u bytes); camera idle",
+                 (unsigned)CAMERA_FRAME_BYTES);
+        s_available = false;
+        s_task = NULL;
+        vTaskDelete(NULL);
+        return;
+    }
+    ESP_LOGI(TAG, "camera task running");
+
+    /* Initialise the block-grid tracker with the settings overlay. */
+    tracker_config_t tcfg;
+    build_tracker_config(&tcfg);
+    tracker_init(&s_tracker, &tcfg);
+    tracker_latch_init(&s_latch);
+    tracker_engage_init(&s_engage);
+    s_last_step_ms = now_ms_cam();
+    s_tracker_ready = true;
+    s_have_pending = false;
+    s_last_face_present = false;
+    s_cascade_phase = 0;
+    s_cascade_scratch = (tracker_cascade_scratch_t *)heap_caps_malloc(
+        sizeof(tracker_cascade_scratch_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (s_cascade_scratch == NULL) {
+        ESP_LOGW(TAG, "cascade scratch alloc failed; tracking-only");
+    }
+
+
+    for (;;) {
+        const uint8_t *data = NULL;
+        size_t len = 0;
+        uint16_t w = 0, h = 0;
+        uint32_t fmt = 0;
+        esp_err_t err = bsp_camera_fetch(&data, &len, &w, &h, &fmt);
+        if (err != ESP_OK) {
+            vTaskDelay(pdMS_TO_TICKS(50));
+            continue;
+        }
+        if (s_capture_pending) {
+            s_capture_pending = false;
+            if (len >= CAMERA_FRAME_BYTES) {
+                ESP_LOGI(TAG, "capture frame %ux%u pixfmt=0x%08x bytes=%u",
+                         (unsigned)w, (unsigned)h, (unsigned)fmt,
+                         (unsigned)len);
+                save_capture(data, CAMERA_FRAME_BYTES);
+            } else {
+                ESP_LOGW(TAG, "capture frame short (%u < %u bytes)",
+                         (unsigned)len, (unsigned)CAMERA_FRAME_BYTES);
+            }
+        }
+        if (app_avatar_camera_mode() && len >= CAMERA_FRAME_BYTES) {
+            camera_frame_be_to_native(data, preview, CAMERA_FRAME_PIXELS);
+            bsp_display_blit(preview);
+        }
+        if (s_tracker_ready && len >= CAMERA_FRAME_BYTES) {
+            uint32_t now = now_ms_cam();
+            uint32_t dt_ms = now - s_last_step_ms;
+            s_last_step_ms = now;
+            tracker_outcome_t o = tracker_step(&s_tracker, data, len, dt_ms);
+            bool locked = tracker_latch_step(&s_latch, o.motion, now);
+            if (locked) {
+                app_head_set_track_pose(true, o.target.pan_deg, o.target.tilt_deg);
+            } else if (s_latch_was_locked) {
+                app_head_set_track_pose(false, 0.0f, 0.0f);
+            }
+            s_latch_was_locked = locked;
+
+            /* ---- Face cascade gating (mirrors camera.rs) ----
+             * Scan ROI centroid: motion candidate -> largest blob;
+             * none -> skip (engagement releases via miss path).
+             * Run only every CASCADE_PERIOD-th frame; replay
+             * last_face on intervening frames so engagement sees a
+             * stable signal. */
+            bool scoring_frame = (s_cascade_phase == 0);
+            s_cascade_phase = (uint8_t)((s_cascade_phase + 1) % 16);
+            bool has_scan_centroid = (o.candidate_count > 0);
+            float scan_nx = has_scan_centroid ? o.candidates[0].nx : 0.0f;
+            float scan_ny = has_scan_centroid ? o.candidates[0].ny : 0.0f;
+
+            if (has_scan_centroid && scoring_frame && !s_have_pending &&
+                s_cascade_scratch != NULL) {
+                if (tracker_cascade_scan_begin(
+                        &tracker_frontal_face, data, len, w, h, scan_nx,
+                        scan_ny, 96, s_cascade_scratch,
+                        &s_pending_cascade)) {
+                    s_have_pending = true;
+                } else {
+                    s_last_face_present = false;
+                }
+            } else if (!has_scan_centroid) {
+                s_have_pending = false;
+                s_last_face_present = false;
+            }
+
+            /* Advance a pending sweep cooperatively. */
+            if (s_have_pending) {
+                tracker_scan_result_t r =
+                    tracker_cascade_scan_slice(&s_pending_cascade, 32);
+                if (r.status == TRACKER_SCAN_DONE) {
+                    s_have_pending = false;
+                    if (r.found) {
+                        s_last_face_nx = r.detection.centroid_nx;
+                        s_last_face_ny = r.detection.centroid_ny;
+                    } else {
+                        s_last_face_present = false;
+                    }
+                }
+            }
+
+            /* Advance engagement hysteresis with this frame's face. */
+            tracker_engage_step(&s_engage, s_last_face_present,
+                                s_last_face_nx, s_last_face_ny, now);
+
+            /* Publish the tracking observation to the avatar's gaze /
+             * expression path (mirrors camera.rs CAMERA_TRACKING_SIGNAL
+             * -> render task -> entity.perception.tracking). */
+            app_avatar_perception_t p;
+            memset(&p, 0, sizeof(p));
+            p.attention = locked ? APP_AVATAR_ATTENTION_TRACKING
+                                 : APP_AVATAR_ATTENTION_NONE;
+            p.track_pan_deg = o.target.pan_deg;
+            p.track_tilt_deg = o.target.tilt_deg;
+            p.engaged = (s_engage.state == TRACKER_ENGAGE_LOCKED);
+            p.has_face_centroid = s_last_face_present;
+            p.face_nx = s_last_face_nx;
+            p.face_ny = s_last_face_ny;
+            app_avatar_set_perception(&p);
+        }
+        bsp_camera_release();
+    }
+}
+
+esp_err_t app_camera_init(void)
+{
+    if (s_task != NULL) {
+        return ESP_OK;
+    }
+    esp_err_t err = bsp_camera_init();
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "camera unavailable (%s); capture/preview disabled",
+                 esp_err_to_name(err));
+        return ESP_OK; /* non-fatal, mirrors audio/display init */
+    }
+    if (xTaskCreate(camera_task, "camera", 4096, NULL, 5, &s_task) != pdPASS) {
+        s_task = NULL;
+        ESP_LOGW(TAG, "camera task create failed");
+        return ESP_FAIL;
+    }
+    s_available = true;
+    return ESP_OK;
+}
+
+bool app_camera_available(void)
+{
+    return s_available;
+}
+
+void app_camera_request_capture(void)
+{
+    s_capture_pending = true;
+}
