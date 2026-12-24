@@ -35,6 +35,7 @@
 #include <esp_netif.h>
 #include <freertos/FreeRTOS.h>
 #include <nvs_flash.h>
+#include <stdio.h>
 #include <stdlib.h>
 
 static const char *TAG = "app/main";
@@ -48,6 +49,27 @@ static void log_internal_heap(const char *where)
     size_t spiram = heap_caps_get_free_size(MALLOC_CAP_SPIRAM);
     ESP_LOGI(TAG, "mem[%s]: internal=%u KiB spiram=%u KiB",
              where, (unsigned)(internal / 1024), (unsigned)(spiram / 1024));
+}
+
+/* docs/MEMORY.md §4: optional heavy components must leave at least this
+ * much internal RAM free for the control plane (httpd task, sockets,
+ * WS state) and runtime headroom; below it the component is skipped. */
+#define MEM_RESERVE_KIB 24u
+
+/* Return true when the internal-RAM reserve still holds; otherwise log a
+ * WARN, record a health event, and skip the optional component. Main task
+ * only, called during boot before the component's own allocation. */
+static bool mem_gate(const char *name)
+{
+    size_t free_internal = heap_caps_get_free_size(MALLOC_CAP_INTERNAL);
+    if (free_internal >= (size_t)MEM_RESERVE_KIB * 1024u) return true;
+    char msg[96];
+    snprintf(msg, sizeof(msg),
+             "mem: skipped %s (%u KiB internal < %u KiB reserve)",
+             name, (unsigned)(free_internal / 1024u), (unsigned)MEM_RESERVE_KIB);
+    ESP_LOGW(TAG, "%s", msg);
+    app_health_record(APP_EVENT_WARN, msg);
+    return false;
 }
 
 /* Supervisor pre-reset hook: release servo holding torque before a
@@ -154,8 +176,36 @@ void app_main(void)
     }
 
     /* Non-essential subsystems are non-fatal: a missing/failed peripheral
-     * must never abort the boot loop before the control plane exists. */
+     * must never abort the boot loop before the control plane exists.
+     * Order per docs/MEMORY.md §4: the control plane (HTTP80/MCP/console/
+     * time/mdns + its guard) starts FIRST, while internal RAM is still free,
+     * so a peripheral or optional-component hang can no longer take the
+     * device off the network. */
     log_internal_heap("start");
+    err = app_time_init();
+    if (err != ESP_OK) ESP_LOGW(TAG, "time init failed: %s", esp_err_to_name(err));
+    err = app_web_init();
+    if (err != ESP_OK) ESP_LOGW(TAG, "web init failed: %s", esp_err_to_name(err));
+    err = app_mcp_init();
+    if (err != ESP_OK) ESP_LOGW(TAG, "mcp init failed: %s", esp_err_to_name(err));
+    err = app_console_init();
+    if (err != ESP_OK) ESP_LOGW(TAG, "console init failed: %s", esp_err_to_name(err));
+    err = app_time_start();
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "time start failed: %s", esp_err_to_name(err));
+        app_health_disable_channel(APP_CH_TIME);
+    }
+    /* P3b: mDNS responder + mimic follower (_stackchan._tcp). */
+    err = app_mdns_init();
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "mdns init failed: %s", esp_err_to_name(err));
+        app_health_disable_channel(APP_CH_MDNS);
+    }
+    /* Control-plane guard: probes GET /health on the main server every 4 s
+     * and resets the chip if the httpd task stops answering. */
+    app_web_start_guard();
+
+    /* Required peripherals (all non-fatal, individually logged). */
     err = bsp_audio_init();
     if (err != ESP_OK) ESP_LOGW(TAG, "audio bsp init failed: %s", esp_err_to_name(err));
     err = app_audio_init();
@@ -226,9 +276,6 @@ void app_main(void)
         app_ota_check_boot_image(crashed);
     }
 
-    /* P3b: BM8563 wall clock + boot-time local-time log lines. */
-    app_time_init();
-
     /* P3a: RUNTIME.RON (palette / mood / face geometry / head offsets). */
     err = app_runtime_init();
     if (err != ESP_OK) ESP_LOGW(TAG, "runtime init failed: %s", esp_err_to_name(err));
@@ -250,7 +297,7 @@ void app_main(void)
     err = app_sensors_init();
     if (err != ESP_OK) ESP_LOGW(TAG, "sensors init failed: %s", esp_err_to_name(err));
 
-    /* P3a: avatar state machine + render task, then control plane. */
+    /* P3a: avatar state machine + render task, then core + sidecar. */
     err = app_avatar_init();
     if (err != ESP_OK) {
         ESP_LOGW(TAG, "avatar init failed: %s", esp_err_to_name(err));
@@ -260,55 +307,51 @@ void app_main(void)
     if (err != ESP_OK) ESP_LOGW(TAG, "core init failed: %s", esp_err_to_name(err));
     err = app_sidecar_init();
     if (err != ESP_OK) ESP_LOGW(TAG, "sidecar init failed: %s", esp_err_to_name(err));
-    /* P3d: GC0308 camera capture/preview (non-fatal when absent). */
-    log_internal_heap("avatar+camera");
-    err = app_camera_init();
-    if (err != ESP_OK) ESP_LOGW(TAG, "camera init failed: %s", esp_err_to_name(err));
-    err = app_wake_word_init();
-    if (err != ESP_OK) ESP_LOGW(TAG, "wake word init failed: %s", esp_err_to_name(err));
-    err = app_esp_now_init();
-    if (err != ESP_OK) ESP_LOGW(TAG, "esp-now init failed: %s", esp_err_to_name(err));
-    log_internal_heap("ble");
-    err = app_ble_init();
-    if (err != ESP_OK) ESP_LOGW(TAG, "ble init failed: %s", esp_err_to_name(err));
-    /* app_blufi_init() is void: it registers the RX callback on the
-     * already-running NimBLE host and allocates nothing, so there is no
-     * failure to log (previously its err was clobbered and app_ble_init's
-     * result got logged twice). */
-    app_blufi_init();
-
-    /* Desktop command surface (status/owner/name/unpair/turn/push)
-     * consumes NUS RX via the BLE inbound callback. */
-    err = app_desktop_control_start();
-    if (err != ESP_OK) ESP_LOGW(TAG, "desktop ctrl start failed: %s", esp_err_to_name(err));
     err = app_input_init();
     if (err != ESP_OK) {
         ESP_LOGW(TAG, "input init failed: %s", esp_err_to_name(err));
         app_health_disable_channel(APP_CH_INPUT);
     }
-    err = app_web_init();
-    if (err != ESP_OK) ESP_LOGW(TAG, "web init failed: %s", esp_err_to_name(err));
-    err = app_mcp_init();
-    if (err != ESP_OK) ESP_LOGW(TAG, "mcp init failed: %s", esp_err_to_name(err));
-    err = app_console_init();
-    if (err != ESP_OK) ESP_LOGW(TAG, "console init failed: %s", esp_err_to_name(err));
-    err = app_time_start();
-    if (err != ESP_OK) {
-        ESP_LOGW(TAG, "time start failed: %s", esp_err_to_name(err));
-        app_health_disable_channel(APP_CH_TIME);
+    log_internal_heap("peripherals");
+
+    /* Optional heavy components: each is only initialised while the
+     * internal-RAM reserve (docs/MEMORY.md §4) still holds. A skip must
+     * never touch HTTP 80 — the control plane already started above. */
+    log_internal_heap("camera");
+    if (mem_gate("camera")) {
+        /* P3d: GC0308 camera capture/preview (non-fatal when absent). */
+        err = app_camera_init();
+        if (err != ESP_OK) ESP_LOGW(TAG, "camera init failed: %s", esp_err_to_name(err));
     }
+    if (mem_gate("wake_word")) {
+        err = app_wake_word_init();
+        if (err != ESP_OK) ESP_LOGW(TAG, "wake word init failed: %s", esp_err_to_name(err));
+    }
+    if (mem_gate("esp_now")) {
+        err = app_esp_now_init();
+        if (err != ESP_OK) ESP_LOGW(TAG, "esp-now init failed: %s", esp_err_to_name(err));
+    }
+    log_internal_heap("ble");
+    bool ble_up = false;
+    if (mem_gate("ble")) {
+        err = app_ble_init();
+        if (err != ESP_OK) {
+            ESP_LOGW(TAG, "ble init failed: %s", esp_err_to_name(err));
+        } else {
+            /* app_blufi_init() is void: it registers the RX callback on the
+             * already-running NimBLE host and allocates nothing. */
+            app_blufi_init();
+            ble_up = true;
+        }
+    }
+    /* Desktop command surface (status/owner/name/unpair/turn/push) consumes
+     * NUS RX via the BLE inbound callback: only useful when BLE is up. */
+    if (ble_up && mem_gate("desktop")) {
+        err = app_desktop_control_start();
+        if (err != ESP_OK) ESP_LOGW(TAG, "desktop ctrl start failed: %s", esp_err_to_name(err));
+    }
+
     app_ota_confirm_after_trial();
-
-    /* P3b: mDNS responder + mimic follower (_stackchan._tcp). */
-    err = app_mdns_init();
-    if (err != ESP_OK) {
-        ESP_LOGW(TAG, "mdns init failed: %s", esp_err_to_name(err));
-        app_health_disable_channel(APP_CH_MDNS);
-    }
-
-    /* Control-plane guard: probes GET /health on the main server every 4 s
-     * and resets the chip if the httpd task stops answering. */
-    app_web_start_guard();
 
     /* Boot is complete: enable the supervisor's task-staleness enforcement
      * and stop the boot-stall timer. */
@@ -316,6 +359,19 @@ void app_main(void)
     app_health_record(APP_EVENT_LIFECYCLE,
                       wifi_ok ? "boot: WiFi connected" : "boot: WiFi offline");
     log_internal_heap("boot complete");
+    /* docs/MEMORY.md §3 floor: internal free < 16 KiB at boot complete is
+     * a regression the /health endpoint now surfaces too. */
+    {
+        size_t free_internal = heap_caps_get_free_size(MALLOC_CAP_INTERNAL);
+        if (free_internal < 16u * 1024u) {
+            char msg[96];
+            snprintf(msg, sizeof(msg),
+                     "mem: boot complete with %u KiB internal free (< 16 KiB floor)",
+                     (unsigned)(free_internal / 1024u));
+            ESP_LOGW(TAG, "%s", msg);
+            app_health_record(APP_EVENT_WARN, msg);
+        }
+    }
     ESP_LOGI(TAG, "init complete; IP=%s (rescue on port %u)",
              app_wifi_ip_string(), (unsigned)rescue_port);
     while (1) {
