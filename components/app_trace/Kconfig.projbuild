@@ -1,0 +1,29 @@
+menu "StackChan application"
+
+    config STACKCHAN_HW_TRACE
+        bool "Hardware operation trace (HW_LOGI/HW_LOGW)"
+        default y
+        help
+            Compile-time switch for the hardware-trace macros in
+            components/app_trace/include/hw_trace.h. When enabled, servo /
+            head / LED / LCD / camera / sensor hardware operations log a
+            "[hw]<tag> ..." line through the single 'hw' ESP_LOG tag. When
+            disabled (n) the macros compile away to nothing: zero output,
+            zero stack cost, nothing to strip later.
+
+            Runtime switch (default ON) via the console 'hwlog on|off|status'
+            command or app_trace_hwlog_set_enabled().
+
+            Note: this is a build-time gate, not the runtime one. Set n here
+            to strip the code from a production image.
+
+    config STACKCHAN_HW_TRACE_DEFAULT
+        bool "Hardware trace runtime default (on at boot)"
+        depends on STACKCHAN_HW_TRACE
+        default y
+        help
+            Initial value of the runtime switch. Default ON so a fresh board
+            can be diagnosed before the operator types 'hwlog off'. The
+            console command 'hwlog on|off|status' flips it at runtime.
+
+endmenu

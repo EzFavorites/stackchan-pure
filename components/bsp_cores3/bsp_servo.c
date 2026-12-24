@@ -1,6 +1,8 @@
 #include "bsp_cores3.h"
+#include "hw_trace.h"
 
 #include <esp_log.h>
+#include <esp_timer.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/semphr.h>
 #include <freertos/task.h>
@@ -42,6 +44,13 @@ static SemaphoreHandle_t s_lock;
 static bool s_torque_on;
 static float s_pan_trim_deg = 0.0f;
 static float s_tilt_trim_deg = SCS_PITCH_TRIM_DEG;
+/* 1 Hz rate limiter for the read_pose trace (the head loop reads at 50 Hz). */
+static uint32_t s_last_pose_log_ms;
+
+static uint32_t now_ms(void)
+{
+    return (uint32_t)(esp_timer_get_time() / 1000);
+}
 
 void bsp_servo_set_trims(float pan_trim_deg, float tilt_trim_deg)
 {
@@ -178,6 +187,8 @@ static uint16_t be16(const uint8_t *b)
 esp_err_t bsp_servo_set_torque(bool enabled)
 {
     if (s_lock == NULL) {
+        HW_LOGW("servo", "set_torque(%s) rejected: bus not initialised",
+                enabled ? "on" : "off");
         return ESP_ERR_INVALID_STATE;
     }
     uint8_t v = enabled ? 1 : 0;
@@ -188,8 +199,8 @@ esp_err_t bsp_servo_set_torque(bool enabled)
         s_torque_on = enabled;
     }
     xSemaphoreGive(s_lock);
-    ESP_LOGI(TAG, "torque %s (%s/%s)", enabled ? "on" : "off",
-             esp_err_to_name(e1), esp_err_to_name(e2));
+    HW_LOGI("servo", "set_torque(%s) -> %s/%s",
+            enabled ? "on" : "off", esp_err_to_name(e1), esp_err_to_name(e2));
     return (e1 == ESP_OK && e2 == ESP_OK) ? ESP_OK : ESP_FAIL;
 }
 
@@ -206,6 +217,7 @@ bool bsp_servo_is_initialized(void)
 esp_err_t bsp_servo_init(void)
 {
     if (s_lock != NULL) {
+        HW_LOGI("servo", "init: already initialised");
         return ESP_OK;
     }
     uart_config_t cfg = {
@@ -226,10 +238,11 @@ esp_err_t bsp_servo_init(void)
 
     s_lock = xSemaphoreCreateMutex();
     if (s_lock == NULL) {
+        HW_LOGW("servo", "init: mutex alloc failed");
         return ESP_ERR_NO_MEM;
     }
-    ESP_LOGI(TAG, "SCSCL bus ready (UART1 %d baud, TX=%d RX=%d)",
-             BSP_SERVO_BAUD, BSP_SERVO_TX_GPIO, BSP_SERVO_RX_GPIO);
+    HW_LOGI("servo", "init: SCSCL bus ready (UART1 %d baud, TX=%d RX=%d)",
+            BSP_SERVO_BAUD, BSP_SERVO_TX_GPIO, BSP_SERVO_RX_GPIO);
     /* Torque must be enabled explicitly: factory defaults and some kits
      * ship with torque off, in which case position writes are accepted on
      * the wire but produce no motion (see Rust board.rs enable_torque).
@@ -256,14 +269,25 @@ esp_err_t bsp_servo_read_pose(float *pan_deg, float *tilt_deg)
     float pan_trim = s_pan_trim_deg;
     float tilt_trim = s_tilt_trim_deg;
     xSemaphoreGive(s_lock);
-    if (e1 != ESP_OK) return e1;
-    if (e2 != ESP_OK) return e2;
+    if (e1 != ESP_OK) {
+        HW_LOGW("servo", "read_pose: yaw read failed: %s", esp_err_to_name(e1));
+        return e1;
+    }
+    if (e2 != ESP_OK) {
+        HW_LOGW("servo", "read_pose: pitch read failed: %s", esp_err_to_name(e2));
+        return e2;
+    }
     uint16_t yraw = be16(ybuf);
     uint16_t praw = be16(pbuf);
     if (pan_deg != NULL) *pan_deg = raw_to_angle(yraw, pan_trim);
     if (tilt_deg != NULL) *tilt_deg = raw_to_angle(praw, tilt_trim);
-    ESP_LOGD(TAG, "read pose raw=%u/%u -> pan=%.1f tilt=%.1f", yraw, praw,
-             pan_deg != NULL ? *pan_deg : 0.0f, tilt_deg != NULL ? *tilt_deg : 0.0f);
+    /* Rate-limited (1 Hz) so a 50 Hz head loop does not flood the log. */
+    if ((now_ms() - s_last_pose_log_ms) >= 1000u) {
+        s_last_pose_log_ms = now_ms();
+        HW_LOGI("servo", "read_pose: raw=%u/%u -> pan=%.1f tilt=%.1f", yraw, praw,
+                pan_deg != NULL ? *pan_deg : 0.0f,
+                tilt_deg != NULL ? *tilt_deg : 0.0f);
+    }
     return ESP_OK;
 }
 
@@ -298,9 +322,12 @@ esp_err_t bsp_servo_read_status(bsp_servo_status_t *out)
 esp_err_t bsp_servo_set_pose(float pan_deg, float tilt_deg)
 {
     if (s_lock == NULL) {
+        HW_LOGW("servo", "set_pose(%.1f,%.1f) rejected: bus not initialised",
+                pan_deg, tilt_deg);
         return ESP_ERR_INVALID_STATE;
     }
     if (!isfinite(pan_deg) || !isfinite(tilt_deg)) {
+        HW_LOGW("servo", "set_pose(%.1f,%.1f) rejected: non-finite", pan_deg, tilt_deg);
         return ESP_ERR_INVALID_ARG;
     }
     if (pan_deg < -PAN_LIMIT_DEG) pan_deg = -PAN_LIMIT_DEG;
@@ -316,7 +343,12 @@ esp_err_t bsp_servo_set_pose(float pan_deg, float tilt_deg)
     esp_err_t e2 = scs_write_pos(BSP_SERVO_PITCH_ID, pitch);
     xSemaphoreGive(s_lock);
 
-    ESP_LOGD(TAG, "pose pan=%.1f tilt=%.1f -> yaw=%u pitch=%u (%s/%s)",
-             pan_deg, tilt_deg, yaw, pitch, esp_err_to_name(e1), esp_err_to_name(e2));
+    /* Rate-limited (10 Hz) — the head planner calls this at 50 Hz. */
+    if ((now_ms() - s_last_pose_log_ms) >= 100u) {
+        s_last_pose_log_ms = now_ms();
+        HW_LOGI("servo", "set_pose(pan=%.1f tilt=%.1f) -> yaw=%u pitch=%u (%s/%s)",
+                pan_deg, tilt_deg, yaw, pitch,
+                esp_err_to_name(e1), esp_err_to_name(e2));
+    }
     return (e1 == ESP_OK && e2 == ESP_OK) ? ESP_OK : ESP_FAIL;
 }

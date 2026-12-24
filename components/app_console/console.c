@@ -1,6 +1,7 @@
 #include "app_console.h"
 #include "app_audio.h"
 #include "app_input.h"
+#include "hw_trace.h"
 
 #include <esp_err.h>
 #include <esp_log.h>
@@ -40,6 +41,7 @@ static void print_help(void)
            "  status                   print audio metrics\n"
            "  panic                    DIAGNOSTIC: trigger a controlled panic (crash-latch selftest)\n"
            "  wedge <task>             DIAGNOSTIC: suspend a task (watchdog selftest; e.g. wedge sensors)\n"
+           "  hwlog on|off|status      hardware trace on/off/state (default on)\n"
            "  help                     this message\n"
            "phrases: greeting | acknowledge_name | battery_low\n"
            "locales: en | zh\n"
@@ -136,6 +138,24 @@ static void handle_line(char *line)
         } else {
             vTaskSuspend(h);
             printf("suspended task '%s' (diagnostic)\n> ", arg);
+        }
+        fflush(stdout);
+    } else if (strcmp(cmd, "hwlog") == 0) {
+        char *arg = strtok(NULL, " ");
+        if (arg == NULL) {
+            printf("usage: hwlog on|off|status\n");
+        } else if (strcmp(arg, "on") == 0) {
+            hw_trace_set_enabled(true);
+            printf("hwlog on\n");
+        } else if (strcmp(arg, "off") == 0) {
+            hw_trace_set_enabled(false);
+            printf("hwlog off\n");
+        } else if (strcmp(arg, "status") == 0) {
+            printf("hwlog: %s (compile=%s)\n",
+                   hw_trace_enabled() ? "on" : "off",
+                   HW_TRACE_COMPILE_ENABLED ? "on" : "off");
+        } else {
+            printf("usage: hwlog on|off|status\n");
         }
         fflush(stdout);
     } else {

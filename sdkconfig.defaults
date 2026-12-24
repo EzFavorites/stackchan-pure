@@ -7,6 +7,11 @@ CONFIG_ESPTOOLPY_FLASHFREQ_80M=y
 CONFIG_PARTITION_TABLE_CUSTOM=y
 CONFIG_PARTITION_TABLE_CUSTOM_FILENAME="partitions.csv"
 
+
+# Hardware trace: who touched which device, with what arguments, and what
+# happened. Compile gate (set to n for a stripped production image).
+# Runtime switch defaults to ON; toggle at the console with `hwlog off`.
+CONFIG_STACKCHAN_HW_TRACE=y
 # Console on USB-Serial-JTAG (CoreS3 USB port) for interactive playback control.
 CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG=y
 CONFIG_ESP_CONSOLE_UART_DEFAULT=n

@@ -3,5 +3,5 @@ idf_component_register(
     INCLUDE_DIRS "include"
     REQUIRES driver esp_codec_dev esp_audio_effects esp_timer log esp_lcd esp_lcd_ili9341 esp_psram
              esp_video esp_driver_cam esp_cam_sensor
-             fatfs sdmmc esp_driver_sdspi esp_driver_spi esp_driver_rmt
+             fatfs sdmmc esp_driver_sdspi esp_driver_spi esp_driver_rmt app_trace
 )

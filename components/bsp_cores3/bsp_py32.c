@@ -1,6 +1,7 @@
 #include "bsp_cores3.h"
-
+#include "hw_trace.h"
 #include <esp_log.h>
+#include <esp_timer.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/semphr.h>
 #include <freertos/task.h>
@@ -37,6 +38,8 @@ static const char *TAG = "bsp/py32";
 static i2c_master_dev_handle_t s_dev;
 static SemaphoreHandle_t s_lock;
 static bsp_servo_power_status_t s_power;
+/* 5 Hz rate limiter for the set_leds trace (LED ring updates each frame). */
+static uint32_t s_last_led_log_ms;
 
 static esp_err_t py32_write(uint8_t reg, uint8_t value)
 {
@@ -96,15 +99,18 @@ esp_err_t bsp_py32_init(void)
     err = py32_config_output_pin(BSP_PY32_SERVO_POWER_PIN, false);
     xSemaphoreGive(s_lock);
     if (err != ESP_OK) {
-        ESP_LOGW(TAG, "servo power pin init (off) failed: %s", esp_err_to_name(err));
+        HW_LOGW("py32", "init: servo power pin (off) failed: %s", esp_err_to_name(err));
+    } else {
+        HW_LOGI("py32", "init: servo power pin default OFF (caller decides)");
     }
-    ESP_LOGI(TAG, "PY32 ready, servo power default OFF (caller decides)");
     return ESP_OK;
 }
 
 esp_err_t bsp_py32_set_servo_power(bool enable)
 {
     if (s_dev == NULL || s_lock == NULL) {
+        HW_LOGW("py32", "set_servo_power(%s) rejected: not initialised",
+                enable ? "on" : "off");
         return ESP_ERR_INVALID_STATE;
     }
     xSemaphoreTake(s_lock, portMAX_DELAY);
@@ -130,13 +136,12 @@ esp_err_t bsp_py32_set_servo_power(bool enable)
         /* Settle after the rail actually changes (the servo power rail has
          * a bulk cap; give it a moment before torque/pose frames). */
         vTaskDelay(pdMS_TO_TICKS(SERVO_POWER_SETTLE_MS));
-        if (enable) {
-            s_power.settled = true;
-            ESP_LOGI(TAG, "servo power ON (attempt %u)", s_power.attempts);
-        } else {
-            s_power.settled = true;
-            ESP_LOGI(TAG, "servo power OFF");
-        }
+        s_power.settled = true;
+        HW_LOGI("py32", "servo power %s (attempt %u)",
+                enable ? "ON" : "OFF", s_power.attempts);
+    } else {
+        HW_LOGW("py32", "servo power %s failed after %u attempts: %s",
+                enable ? "ON" : "OFF", s_power.attempts, esp_err_to_name(err));
     }
     return err;
 }
@@ -172,5 +177,11 @@ esp_err_t bsp_py32_set_leds(const uint16_t *rgb565, size_t count)
         err = py32_set_bit(REG_LED_CFG, LED_REFRESH_BIT, true);
     }
     xSemaphoreGive(s_lock);
+    /* Rate-limited (5 Hz) — the LED ring updates every animation frame. */
+    if ((esp_timer_get_time() / 1000 - s_last_led_log_ms) >= 200u) {
+        s_last_led_log_ms = (uint32_t)(esp_timer_get_time() / 1000);
+        HW_LOGI("py32", "set_leds(count=%u) -> %s", (unsigned)count,
+                err == ESP_OK ? "ok" : esp_err_to_name(err));
+    }
     return err;
 }
