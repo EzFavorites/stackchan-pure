@@ -14,6 +14,8 @@
 
 #include <cJSON.h>
 #include <esp_app_desc.h>
+#include <esp_attr.h>
+#include <esp_heap_caps.h>
 #include <esp_log.h>
 #include <esp_random.h>
 #include <esp_system.h>
@@ -602,6 +604,10 @@ char *app_core_health_json(void)
     const esp_app_desc_t *desc = esp_app_get_description();
     cJSON_AddStringToObject(root, "version", desc != NULL ? desc->version : "unknown");
     cJSON_AddNumberToObject(root, "free_heap_bytes", (double)esp_get_free_heap_size());
+    cJSON_AddNumberToObject(root, "internal_free_bytes",
+                            (double)heap_caps_get_free_size(MALLOC_CAP_INTERNAL));
+    cJSON_AddNumberToObject(root, "internal_min_free_bytes",
+                            (double)heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL));
     int ota_slot = app_ota_running_slot();
     if (ota_slot >= 0) cJSON_AddNumberToObject(root, "ota_slot", ota_slot);
     else cJSON_AddNullToObject(root, "ota_slot");
@@ -654,7 +660,7 @@ char *app_core_sensors_json(void)
 
 char *app_core_sensor_history_json(void)
 {
-    static app_sensors_snapshot_t hist[APP_SENSOR_HISTORY_CAP];
+    static app_sensors_snapshot_t hist[APP_SENSOR_HISTORY_CAP] EXT_RAM_BSS_ATTR;
     static uint32_t ages[APP_SENSOR_HISTORY_CAP];
     int n = app_sensors_get_history(hist, ages, APP_SENSOR_HISTORY_CAP);
 

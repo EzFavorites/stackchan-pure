@@ -52,13 +52,23 @@ ESP32-S3 只有 512 KiB 内部 SRAM（部分被 cache/外设/ROM 占用）。实
 
 顺序原则：`rescue > wifi/settings > 关键控制面（HTTP80/MCP/console/time/mdns）> 必需外设（audio/display/avatar/head/sensors）> 可选重组件（camera/wake/espnow/ble/desktop）`。
 
-- 可选重组件各自按 `heap_caps_get_free_size(MALLOC_CAP_INTERNAL)` 门槛 gated：低于预留（默认 **24 KiB**，集中宏 `MEM_RESERVE_KIB`）则 skip，打 `ESP_LOGW` + `app_health_record(APP_EVENT_WARN, …)` + `app_health_disable_channel(对应通道)`。
+- 可选重组件各自按 `heap_caps_get_free_size(MALLOC_CAP_INTERNAL)` 门槛 gated：低于预留（默认 **24 KiB**，集中宏 `MEM_RESERVE_KIB`）则 skip，打 `ESP_LOGW` + `app_health_record(APP_EVENT_WARN, …)`。可选组件（camera/wake/espnow/ble/desktop）没有自己的 health beat 通道，skip 时**不** disable channel；只有带 beat 的组件（audio/head/input/avatar/mdns/time）init 失败才 `app_health_disable_channel(对应通道)`。
 - 可选组件失败**绝不能**拖垮 HTTP 80；控制面必须先于它们启动。
 - 每个可选组件前打印 `log_internal_heap("<name>")`。
 
 ## 5. 已知风险：PSRAM 栈与 flash cache-off
 
 `httpd_config_t.task_caps`（IDF 5.5.4 原生字段，`httpd_main.c:531` → `xTaskCreatePinnedToCoreWithCaps`）可把 httpd 任务栈放 PSRAM。**但** `app_web` 的 `/settings`、`/crash`、`/restart` 等路由写 FATFS/SD，flash 写路径调用 `spi_flash_disable_interrupts_caches_and_other_cpu()`（`spi_flash_os_func_app.c:75`）——cache 关闭期间 PSRAM 不可访问。**因此：默认不把 httpd/控制面栈放 PSRAM；只有确认该任务不触发 flash cache-off 时才用 `task_caps`。** 本文件落地的方案是「顺序重排 + 门槛 gating」保证 HTTP80 起得来，不依赖 PSRAM 栈。
+
+### 5.1 BT/MSYS 归属核实结论（map 实证，2026-12-24 build）
+
+当前 `sdkconfig` 为 `CONFIG_BT_NIMBLE_MEM_ALLOC_MODE_EXTERNAL=y`。`build/stackchan_c.map` 逐行统计 `esp-idf/bt/*`（`libbt.a` + `libbtdm_app.a`）最终落位：
+
+- **PSRAM `.ext_ram`：≈19.8 KiB**（`0x3c18..`/`0x3c19..` = `.ext_ram.data`，`0x3c25..` = `.ext_ram.bss`，含 MSYS/HCI/ble_hs 池）。
+- **内部 `.dram0`：仅 ≈180 B**（`0x3fcaa…` 的少量 host `.data` 常量）。
+
+**结论：不必裁 BT 静态。** 调小 MSYS/池子只省 PSRAM，不省内部 DRAM。boot 日志里 `ble` 点内部 free 的大降量（6.2u 基线 140→79 KiB）不是 libbt 静态（只有 0.2 KiB），而是**运行期**：controller 创建的 TCB+栈（默认内部 DRAM）+ 队列 + 内部池分配。若设备实测内部 free 仍不足，裁的是**任务栈**（`/tasks` HWM）而不是 BT 静态符号。
+
 
 ## 6. 构建期守卫
 `tools/check_mem_budget.py`（host 端 python3，由 `build.sh` 在 `build` 成功后调用）：
@@ -75,6 +85,6 @@ ESP32-S3 只有 512 KiB 内部 SRAM（部分被 cache/外设/ROM 占用）。实
 - [ ] 静态缓冲：≥2–4 KiB 非 DMA → `EXT_RAM_BSS_ATTR`；≥4 KiB 必须 `.ext_ram.bss`。
 - [ ] 结构体内嵌锁/队列/atomic → 禁止 `EXT_RAM_BSS_ATTR`。
 - [ ] 任务栈：默认内部；合计 ≤80 KiB；先看 `/tasks` high-water 再裁。
-- [ ] 可选组件：加 `log_internal_heap` + 内部堆门槛（`MEM_RESERVE_KIB`）+ skip 时 WARN/event/disable_channel。
+- [ ] 可选组件：加 `log_internal_heap` + 内部堆门槛（`MEM_RESERVE_KIB`）+ skip 时 WARN/event（有 beat 通道的再 disable_channel）。
 - [ ] 初始化顺序：不早于控制面；不拖垮 HTTP80。
 - [ ] 跑 `./build.sh build`（守卫过）+ `./tests/run_host_tests.sh`。
