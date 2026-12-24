@@ -194,14 +194,22 @@ bool bsp_servo_is_initialized(void);
 /// Init SPI3 + ILI9342(C/E) LCD, AW9523 panel reset and AXP2101 backlight.
 esp_err_t bsp_display_init(void);
 
-/// Push one full-frame RGB565 buffer (320x240, row-major) to the panel.
+/// Push one full-frame RGB565 buffer (320x240, row-major, panel-native
+/// little-endian uint16 pixels) to the panel.
 esp_err_t bsp_display_blit(const uint16_t *frame);
+
+/// Push one full-frame 320x240 RGB565 buffer whose bytes are already in
+/// panel wire (big-endian) order -- the GC0308 RGB565X mmap frame: copied
+/// into the band buffer as-is (no pixel conversion, no intermediate
+/// buffer). `frame_be` must be 2-byte aligned and at least
+/// BSP_LCD_WIDTH * BSP_LCD_HEIGHT * 2 bytes; valid until return.
+esp_err_t bsp_display_blit_be(const uint8_t *frame_be);
 
 /* ------------------------------------------------------------------ */
 /* Camera — GC0308 DVP via esp_video (xiaozhi/StackChan CoreS3 path)   */
 /* ------------------------------------------------------------------ */
 /// Init esp_video DVP+SCCB (GC0308, RGB565_BE 320x240 @ 20 FPS), open the
-/// DVP video device, request 2 mmap buffers and start streaming. Idempotent.
+/// DVP video device, request 3 mmap buffers and start streaming. Idempotent.
 esp_err_t bsp_camera_init(void);
 
 /// True once the camera is streaming.

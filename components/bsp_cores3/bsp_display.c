@@ -10,14 +10,15 @@
 #include <freertos/semphr.h>
 #include <freertos/task.h>
 #include <string.h>
+#include "hw_trace.h"
 
 /* Panel wire order. The Rust reference (mipidsi ILI9342CRgb565,
  * ColorOrder::Bgr + ColorInversion::Inverted) emits RGB565 pixels
  * high-byte-first. The C avatar canvas holds native little-endian u16
- * (`(r<<11)|(g<<5)|b`), so every pixel must be byte-swapped before SPI
- * — same for the camera preview (camera_frame_be_to_native already
- * produced native LE). bsp_display_blit's contract: native-LE in, BE on
- * the wire. */
+ * (`(r<<11)|(g<<5)|b`), so every pixel must be byte-swapped before SPI.
+ * The camera RGB565X frame is already wire-order, so bsp_display_blit_be
+ * memcpys it as-is. bsp_display_blit's contract: native-LE in, BE on the
+ * wire; bsp_display_blit_be's: BE bytes in, unchanged on the wire. */
 static inline uint16_t lcd_swap16(uint16_t v)
 {
     return (uint16_t)((v >> 8) | (v << 8));
@@ -231,7 +232,18 @@ esp_err_t bsp_display_init(void)
 /* ------------------------------------------------------------------ */
 /* Full frame blit                                                      */
 /* ------------------------------------------------------------------ */
-esp_err_t bsp_display_blit(const uint16_t *frame)
+/* HW trace of the blit path: copy (band fill) time vs DMA-wait time,
+ * plus a cumulative count of per-band DMA timeouts. One summary every
+ * 32 blits; `to` is the running timeout total. */
+static int64_t s_blit_copy_sum, s_blit_copy_max;
+static int64_t s_blit_dma_sum, s_blit_dma_max;
+static uint32_t s_blit_calls, s_blit_timeouts;
+
+/* Shared band loop. `be_copy` selects how one band lands in `band`:
+ * false = byte-swap native-LE canvas pixels (avatar face), true =
+ * memcpy wire-order BE camera bytes. All lock / DMA-wait / error
+ * handling is shared. */
+static esp_err_t blit_bands(const uint16_t *frame, bool be_copy, const char *tag)
 {
     if (s_panel == NULL || s_lock == NULL) {
         return ESP_ERR_INVALID_STATE;
@@ -249,14 +261,47 @@ esp_err_t bsp_display_blit(const uint16_t *frame)
         int rows = BSP_LCD_HEIGHT - y0 < BAND ? BSP_LCD_HEIGHT - y0 : BAND;
         size_t pixels = (size_t)rows * BSP_LCD_WIDTH;
         const uint16_t *src = frame + (size_t)y0 * BSP_LCD_WIDTH;
-        /* Native little-endian canvas -> big-endian wire, matching the
-         * Rust ILI9342CRgb565. Swap here (not at the callers) so every
-         * path (avatar face + camera preview) shares one wire contract. */
-        for (size_t i = 0; i < pixels; ++i) {
-            band[i] = lcd_swap16(src[i]);
+        int64_t t0 = esp_timer_get_time();
+        if (be_copy) {
+            /* Camera RGB565X bytes are already wire order (BE): memcpy,
+             * no per-pixel swap. The old path swapped to native LE in
+             * app_camera and back to BE here, for no net effect. */
+            memcpy(band, src, pixels * sizeof(uint16_t));
+        } else {
+            /* Native little-endian canvas -> big-endian wire, matching
+             * the Rust ILI9342CRgb565. Swap here (not at the callers)
+             * so every path shares one wire contract. */
+            for (size_t i = 0; i < pixels; ++i) {
+                band[i] = lcd_swap16(src[i]);
+            }
         }
+        int64_t t1 = esp_timer_get_time();
         esp_err_t err = esp_lcd_panel_draw_bitmap(s_panel, 0, y0, BSP_LCD_WIDTH,
                                                   y0 + rows, band);
+        int64_t w0 = esp_timer_get_time();
+        if (err == ESP_OK) {
+            /* Wait for THIS band's DMA. One draw_bitmap -> one
+             * color-trans-done, so the wait is unconditional (no
+             * in-flight flag: an ISR that runs before the check would
+             * leave a stale token the next band would consume too
+             * early, shifting 8 rows). */
+            if (xSemaphoreTake(s_tx_done_sem, pdMS_TO_TICKS(BLIT_TX_TIMEOUT_MS))
+                    != pdTRUE) {
+                drain_tx_done();
+                bsp_spi_bus_unlock();
+                xSemaphoreGive(s_lock);
+                ESP_LOGE(TAG, "draw_bitmap y=%d tx timeout", y0);
+                s_blit_timeouts++;
+                return ESP_ERR_TIMEOUT;
+            }
+        }
+        int64_t w1 = esp_timer_get_time();
+        int64_t copy_us = t1 - t0;
+        int64_t dma_us = w1 - w0;
+        s_blit_copy_sum += copy_us;
+        s_blit_dma_sum += dma_us;
+        if (copy_us > s_blit_copy_max) s_blit_copy_max = copy_us;
+        if (dma_us > s_blit_dma_max) s_blit_dma_max = dma_us;
         if (err != ESP_OK) {
             drain_tx_done();
             bsp_spi_bus_unlock();
@@ -264,20 +309,40 @@ esp_err_t bsp_display_blit(const uint16_t *frame)
             ESP_LOGE(TAG, "draw_bitmap y=%d failed: %s", y0, esp_err_to_name(err));
             return err;
         }
-        /* Wait for THIS band's DMA. One draw_bitmap -> one color-trans-done,
-         * so the wait is unconditional (no in-flight flag: an ISR that runs
-         * before the check would leave a stale token the next band would
-         * consume too early, shifting 8 rows). */
-        if (xSemaphoreTake(s_tx_done_sem, pdMS_TO_TICKS(BLIT_TX_TIMEOUT_MS))
-                != pdTRUE) {
-            drain_tx_done();
-            bsp_spi_bus_unlock();
-            xSemaphoreGive(s_lock);
-            ESP_LOGE(TAG, "draw_bitmap y=%d tx timeout", y0);
-            return ESP_ERR_TIMEOUT;
-        }
     }
     bsp_spi_bus_unlock();
     xSemaphoreGive(s_lock);
+    if (++s_blit_calls % 32 == 0) {
+        /* copy/dma: average per-blit total (30 bands each); bandmax: worst
+         * single band of copy then dma; to: cumulative per-band timeouts. */
+        HW_LOGI("display",
+                "blit[%s] copy=%lus dma=%lus bandmax %lus/%lus to=%lu",
+                tag,
+                (unsigned long)(s_blit_copy_sum / 32),
+                (unsigned long)(s_blit_dma_sum / 32),
+                (unsigned long)s_blit_copy_max,
+                (unsigned long)s_blit_dma_max,
+                (unsigned long)s_blit_timeouts);
+        s_blit_copy_sum = s_blit_copy_max = 0;
+        s_blit_dma_sum = s_blit_dma_max = 0;
+    }
     return ESP_OK;
+}
+
+/* Push one full 320x240 RGB565 frame in panel-native little-endian u16
+ * (the avatar canvas): the band loop swaps each pixel to wire order. */
+esp_err_t bsp_display_blit(const uint16_t *frame)
+{
+    return blit_bands(frame, false, "sw");
+}
+
+/* Push one full 320x240 RGB565 frame whose bytes are ALREADY wire
+ * (big-endian) order — i.e. the GC0308 RGB565X mmap buffer: memcpy into
+ * the band, no per-pixel conversion, no intermediate buffer. `frame_be`
+ * must hold BSP_LCD_WIDTH*BSP_LCD_HEIGHT*2 bytes and be 2-byte aligned.
+ * Returns the same errors as bsp_display_blit(). */
+esp_err_t bsp_display_blit_be(const uint8_t *frame_be)
+{
+    if (frame_be == NULL) return ESP_ERR_INVALID_ARG;
+    return blit_bands((const uint16_t *)frame_be, true, "be");
 }

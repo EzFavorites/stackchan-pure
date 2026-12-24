@@ -52,6 +52,34 @@ static void test_be_to_native_full_frame(void)
     check(ok, "full QVGA frame byte-swapped in order");
 }
 
+static void test_be_to_native_is_wire_identity(void)
+{
+    /* The camera mmap bytes are wire (big-endian) order and the panel blit
+     * memcpys them as-is; the OLD preview path converted to native LE and
+     * the blit byte-swapped back to BE. Invariant: converting to native LE
+     * and back (the lcd_swap16 mirror) must reproduce the source bytes
+     * exactly, i.e. the old path's net pixel value on the wire is identity.
+     * This is the host proof that pushing the BE frame directly (no swap)
+     * produces identical wire pixels. */
+    static uint8_t src[CAMERA_FRAME_BYTES];
+    static uint16_t native[CAMERA_FRAME_PIXELS];
+    for (size_t i = 0; i < CAMERA_FRAME_PIXELS; ++i) {
+        src[i * 2] = (uint8_t)((i * 31u + 17u) & 0xFFu);
+        src[i * 2 + 1] = (uint8_t)((i * 59u + 23u) & 0xFFu);
+    }
+    camera_frame_be_to_native(src, native, CAMERA_FRAME_PIXELS);
+    int ok = 1;
+    for (size_t i = 0; i < CAMERA_FRAME_PIXELS; ++i) {
+        uint16_t back = (uint16_t)((native[i] >> 8) | (native[i] << 8));
+        if ((uint8_t)(back & 0xFFu) != src[i * 2] ||
+            (uint8_t)(back >> 8) != src[i * 2 + 1]) {
+            ok = 0;
+            break;
+        }
+    }
+    check(ok, "swap(be_to_native(bytes)) reproduces the wire bytes");
+}
+
 static void test_null_safe(void)
 {
     uint8_t src[2] = {0, 0};
@@ -68,6 +96,7 @@ int main(void)
     test_frame_constants();
     test_be_to_native_known_colors();
     test_be_to_native_full_frame();
+    test_be_to_native_is_wire_identity();
     test_null_safe();
     if (failures == 0) {
         printf("PASS: all camera_frame tests\n");
