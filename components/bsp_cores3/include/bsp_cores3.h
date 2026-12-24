@@ -197,6 +197,12 @@ esp_err_t bsp_display_init(void);
 /// Push one full-frame RGB565 buffer (320x240, row-major) to the panel.
 esp_err_t bsp_display_blit(const uint16_t *frame);
 
+/// Push only the dirty bands of a 320x240 RGB565 frame. `x0`/`x1` are
+/// per-band half-open x-spans (`[x0[i], x1[i])`, 30 bands); a band with
+/// `x0[i] >= x1[i]` is skipped. NULL spans push the full frame.
+esp_err_t bsp_display_blit_bands(const uint16_t *frame, const uint16_t *x0,
+                                 const uint16_t *x1);
+
 /* ------------------------------------------------------------------ */
 /* Camera — GC0308 DVP via esp_video (xiaozhi/StackChan CoreS3 path)   */
 /* ------------------------------------------------------------------ */

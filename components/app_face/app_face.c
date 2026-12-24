@@ -51,7 +51,8 @@ void app_face_reset(void)
     s_style_init = false;
 }
 
-void app_face_render_frame(const app_face_frame_t *frame, uint16_t *pixels, int64_t now_us)
+void app_face_render_frame(const app_face_frame_t *frame, uint16_t *pixels,
+                           int64_t now_us)
 {
     if (frame == NULL || pixels == NULL) return;
 

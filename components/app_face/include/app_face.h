@@ -3,6 +3,8 @@
 #include <stdbool.h>
 #include <stdint.h>
 
+#include "face_dirty.h"
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -162,7 +164,11 @@ typedef struct {
 } app_face_frame_t;
 
 void app_face_reset(void);
-void app_face_render_frame(const app_face_frame_t *frame, uint16_t *pixels, int64_t now_us);
+/* Render one composed frame into `pixels` (full clear + elements + overlays,
+ * exactly the plain-renderer output). The per-band dirty diff is computed
+ * separately by the caller against the previous frame. */
+void app_face_render_frame(const app_face_frame_t *frame, uint16_t *pixels,
+                           int64_t now_us);
 
 #ifdef __cplusplus
 }

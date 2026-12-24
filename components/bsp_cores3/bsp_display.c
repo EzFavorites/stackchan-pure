@@ -231,6 +231,47 @@ esp_err_t bsp_display_init(void)
 /* ------------------------------------------------------------------ */
 /* Full frame blit                                                      */
 /* ------------------------------------------------------------------ */
+/*
+ * Push one band of `frame` (native little-endian RGB565) to the panel.
+ * Caller holds s_lock + SPI bus and is in LCD mode. On success the band's
+ * DMA completion token is consumed; on any failure the pending tokens are
+ * drained and the error is returned (the caller must still unlock + give).
+ */
+static esp_err_t blit_band(const uint16_t *frame, int y0, int rows,
+                           int x0, int x1)
+{
+    static uint16_t band[BSP_LCD_WIDTH * BAND_ROWS];
+    size_t pixels = (size_t)rows * (size_t)(x1 - x0);
+    const uint16_t *src = frame + (size_t)y0 * BSP_LCD_WIDTH + x0;
+    /* Native little-endian canvas -> big-endian wire, matching the
+     * Rust ILI9342CRgb565. Swap here (not at the callers) so every
+     * path (avatar face + camera preview) shares one wire contract. */
+    for (size_t i = 0; i < pixels; ++i) {
+        band[i] = lcd_swap16(src[i]);
+    }
+    esp_err_t err = esp_lcd_panel_draw_bitmap(s_panel, x0, y0, x1, y0 + rows,
+                                              band);
+    if (err != ESP_OK) {
+        drain_tx_done();
+        ESP_LOGE(TAG, "draw_bitmap x=%d..%d y=%d failed: %s",
+                 x0, x1, y0, esp_err_to_name(err));
+        return err;
+    }
+    /* Wait for THIS band's DMA. One draw_bitmap -> one color-trans-done,
+     * so the wait is unconditional (no in-flight flag: an ISR that runs
+     * before the check would leave a stale token the next band would
+     * consume too early, shifting 8 rows). */
+    if (xSemaphoreTake(s_tx_done_sem, pdMS_TO_TICKS(BLIT_TX_TIMEOUT_MS))
+            != pdTRUE) {
+        drain_tx_done();
+        ESP_LOGE(TAG, "draw_bitmap x=%d..%d y=%d tx timeout",
+                 x0, x1, y0);
+        return ESP_ERR_TIMEOUT;
+    }
+    return ESP_OK;
+}
+
+/* Full-frame blit: every band, full width. */
 esp_err_t bsp_display_blit(const uint16_t *frame)
 {
     if (s_panel == NULL || s_lock == NULL) {
@@ -238,43 +279,62 @@ esp_err_t bsp_display_blit(const uint16_t *frame)
     }
     if (frame == NULL) return ESP_ERR_INVALID_ARG;
 
-    enum { BAND = 8 };
-    static uint16_t band[BSP_LCD_WIDTH * BAND];
-
     xSemaphoreTake(s_lock, portMAX_DELAY);
     drain_tx_done();
     bsp_spi_bus_lock();
     bsp_spi_bus_lcd_mode();
-    for (int y0 = 0; y0 < BSP_LCD_HEIGHT; y0 += BAND) {
-        int rows = BSP_LCD_HEIGHT - y0 < BAND ? BSP_LCD_HEIGHT - y0 : BAND;
-        size_t pixels = (size_t)rows * BSP_LCD_WIDTH;
-        const uint16_t *src = frame + (size_t)y0 * BSP_LCD_WIDTH;
-        /* Native little-endian canvas -> big-endian wire, matching the
-         * Rust ILI9342CRgb565. Swap here (not at the callers) so every
-         * path (avatar face + camera preview) shares one wire contract. */
-        for (size_t i = 0; i < pixels; ++i) {
-            band[i] = lcd_swap16(src[i]);
-        }
-        esp_err_t err = esp_lcd_panel_draw_bitmap(s_panel, 0, y0, BSP_LCD_WIDTH,
-                                                  y0 + rows, band);
+    for (int y0 = 0; y0 < BSP_LCD_HEIGHT; y0 += BAND_ROWS) {
+        int rows = BSP_LCD_HEIGHT - y0 < BAND_ROWS ? BSP_LCD_HEIGHT - y0
+                                                   : BAND_ROWS;
+        esp_err_t err = blit_band(frame, y0, rows, 0, BSP_LCD_WIDTH);
         if (err != ESP_OK) {
-            drain_tx_done();
             bsp_spi_bus_unlock();
             xSemaphoreGive(s_lock);
-            ESP_LOGE(TAG, "draw_bitmap y=%d failed: %s", y0, esp_err_to_name(err));
             return err;
         }
-        /* Wait for THIS band's DMA. One draw_bitmap -> one color-trans-done,
-         * so the wait is unconditional (no in-flight flag: an ISR that runs
-         * before the check would leave a stale token the next band would
-         * consume too early, shifting 8 rows). */
-        if (xSemaphoreTake(s_tx_done_sem, pdMS_TO_TICKS(BLIT_TX_TIMEOUT_MS))
-                != pdTRUE) {
-            drain_tx_done();
+    }
+    bsp_spi_bus_unlock();
+    xSemaphoreGive(s_lock);
+    return ESP_OK;
+}
+
+/*
+ * Banded blit: push only the dirty bands. `x0`/`x1` are per-band half-open
+ * x-spans (`[x0[i], x1[i])`, one per BAND_COUNT_MAX band; a band is skipped
+ * when `x0[i] >= x1[i]`). NULL spans push the full frame, and a span wider
+ * than the canvas is clipped. Each band is still byte-swapped and waits for
+ * its own DMA completion.
+ */
+esp_err_t bsp_display_blit_bands(const uint16_t *frame, const uint16_t *x0,
+                                 const uint16_t *x1)
+{
+    if (s_panel == NULL || s_lock == NULL) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    if (frame == NULL) return ESP_ERR_INVALID_ARG;
+
+    bool full = (x0 == NULL || x1 == NULL);
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    drain_tx_done();
+    bsp_spi_bus_lock();
+    bsp_spi_bus_lcd_mode();
+    for (int band = 0; band < BAND_COUNT_MAX; ++band) {
+        int y0 = band * BAND_ROWS;
+        int rows = BSP_LCD_HEIGHT - y0 < BAND_ROWS ? BSP_LCD_HEIGHT - y0
+                                                   : BAND_ROWS;
+        int bx0 = 0, bx1 = BSP_LCD_WIDTH;
+        if (!full) {
+            bx0 = x0[band];
+            bx1 = x1[band];
+            if (bx0 < 0) bx0 = 0;
+            if (bx1 > BSP_LCD_WIDTH) bx1 = BSP_LCD_WIDTH;
+            if (bx0 >= bx1) continue;
+        }
+        esp_err_t err = blit_band(frame, y0, rows, bx0, bx1);
+        if (err != ESP_OK) {
             bsp_spi_bus_unlock();
             xSemaphoreGive(s_lock);
-            ESP_LOGE(TAG, "draw_bitmap y=%d tx timeout", y0);
-            return ESP_ERR_TIMEOUT;
+            return err;
         }
     }
     bsp_spi_bus_unlock();
