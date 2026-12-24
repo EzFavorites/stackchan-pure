@@ -193,9 +193,15 @@ static void draw_decorator(face_canvas_t *c, int dec)
 {
     switch (dec) {
     case DEC_HEART:
+        /* Two 12-px lobes (centres 266,56 and 274,56) + bottom triangle.
+         * The triangle base is aligned with the lobe silhouette at y=59
+         * (x 261..278) instead of the upstream 21-px base at y=61, which
+         * stuck out 2-3 px beyond the narrowed lobe bottoms and read as a
+         * misaligned/overlaid lower half. Apex stays at the same bottom
+         * (y=74, centred on the 269.5 union centre). */
         fp_fill_circle(c, 260, 50, 12, C_HEART);
         fp_fill_circle(c, 268, 50, 12, C_HEART);
-        fp_fill_triangle(c, 260, 61, 280, 61, 270, 74, C_HEART);
+        fp_fill_triangle(c, 261, 59, 278, 59, 269, 74, C_HEART);
         break;
     case DEC_SWEAT:
         fp_fill_ellipse(c, 264, 46, 12, 18, C_SWEAT);

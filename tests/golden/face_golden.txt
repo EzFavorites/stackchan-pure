@@ -1,4 +1,7 @@
 # stackchan face golden v1 (labels: 84, crc32: IEEE)
+# NOTE(stackchan-pure): decorator:heart and combined:happy updated for the
+# smoothed heart geometry in components/app_face/face_draw.c (triangle base
+# aligned to the lobe silhouette); other labels still match upstream Rust golden.
 default 808b3e56
 emotion:neutral 808b3e56
 emotion:happy 0daf02a0
@@ -21,7 +24,7 @@ geometry:default 808b3e56
 geometry:chibi 77dda654
 geometry:wide ef174414
 geometry:sleepy 245d2cdf
-decorator:heart be11d86b
+decorator:heart 1acd181a
 decorator:sweat 69366af9
 decorator:dizzy 2b5b7cb0
 decorator:ear affeebb1
@@ -50,7 +53,7 @@ anim:mouth_open_50 95e0de93
 anim:mouth_open_100 37bc71f6
 anim:happy_mouth_open 39cbaa7f
 sleep 5bc3b916
-combined:happy 65b9a57e
+combined:happy c165650f
 toast:info 3417a92d
 toast:warn 22d13ffc
 toast:error f8189146
