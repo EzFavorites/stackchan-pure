@@ -67,24 +67,34 @@ static esp_lcd_panel_io_handle_t s_panel_io;
 static esp_lcd_panel_handle_t s_panel;
 static SemaphoreHandle_t s_lock;
 /* Async SPI color-transfer completion. esp_lcd_panel_io_spi enqueues
- * each band's DMA with trans_queue_depth=10 and returns immediately;
- * the band buffer must not be rewritten until the transfer actually
- * finishes. The trans-done callback signals a counting semaphore that
- * bsp_display_blit waits on before reusing `band`. */
+ * each band's DMA and returns immediately; the band buffer must not be
+ * rewritten until the transfer actually finishes. The trans-done
+ * callback signals a counting semaphore that bsp_display_blit waits on
+ * before reusing `band`. Each draw_bitmap of one band produces exactly
+ * one color-trans-done callback, so blit waits exactly once per band and
+ * the semaphore count is drained on entry and on any error path (a
+ * leftover token would be mistaken for the next band's completion). */
 static SemaphoreHandle_t s_tx_done_sem;
-static volatile bool s_tx_inflight;
 
 static bool lcd_color_trans_done(esp_lcd_panel_io_handle_t io,
                                  esp_lcd_panel_io_event_data_t *edata,
                                  void *user_ctx)
 {
     (void)io; (void)edata; (void)user_ctx;
-    s_tx_inflight = false;
     BaseType_t hi = pdFALSE;
     if (s_tx_done_sem != NULL) {
         xSemaphoreGiveFromISR(s_tx_done_sem, &hi);
     }
     return hi == pdTRUE;
+}
+
+/* Drop leftover completion tokens so a stale one cannot be mistaken for a
+ * transfer that has not started yet (prior timeout / error path). */
+static void drain_tx_done(void)
+{
+    if (s_tx_done_sem == NULL) return;
+    while (xSemaphoreTake(s_tx_done_sem, 0) == pdTRUE) {
+    }
 }
 
 
@@ -153,7 +163,7 @@ esp_err_t bsp_display_init(void)
          * panel latched data on the wrong edge. */
         .spi_mode = 0,
         .pclk_hz = 40 * 1000 * 1000,
-        .trans_queue_depth = 10,
+        .trans_queue_depth = 2,
         .lcd_cmd_bits = 8,
         .lcd_param_bits = 8,
     };
@@ -232,6 +242,7 @@ esp_err_t bsp_display_blit(const uint16_t *frame)
     static uint16_t band[BSP_LCD_WIDTH * BAND];
 
     xSemaphoreTake(s_lock, portMAX_DELAY);
+    drain_tx_done();
     bsp_spi_bus_lock();
     bsp_spi_bus_lcd_mode();
     for (int y0 = 0; y0 < BSP_LCD_HEIGHT; y0 += BAND) {
@@ -244,28 +255,26 @@ esp_err_t bsp_display_blit(const uint16_t *frame)
         for (size_t i = 0; i < pixels; ++i) {
             band[i] = lcd_swap16(src[i]);
         }
-        s_tx_inflight = true;
         esp_err_t err = esp_lcd_panel_draw_bitmap(s_panel, 0, y0, BSP_LCD_WIDTH,
                                                   y0 + rows, band);
         if (err != ESP_OK) {
-            s_tx_inflight = false;
+            drain_tx_done();
             bsp_spi_bus_unlock();
             xSemaphoreGive(s_lock);
             ESP_LOGE(TAG, "draw_bitmap y=%d failed: %s", y0, esp_err_to_name(err));
             return err;
         }
-        /* esp_lcd_panel_io_spi enqueues the DMA and returns; wait for the
-         * transfer to actually complete before the next band overwrites
-         * `band`. Timeout keeps a wedged DMA from deadlocking the blit. */
-        if (s_tx_inflight) {
-            if (xSemaphoreTake(s_tx_done_sem, pdMS_TO_TICKS(BLIT_TX_TIMEOUT_MS))
-                    != pdTRUE) {
-                s_tx_inflight = false;
-                bsp_spi_bus_unlock();
-                xSemaphoreGive(s_lock);
-                ESP_LOGE(TAG, "draw_bitmap y=%d tx timeout", y0);
-                return ESP_ERR_TIMEOUT;
-            }
+        /* Wait for THIS band's DMA. One draw_bitmap -> one color-trans-done,
+         * so the wait is unconditional (no in-flight flag: an ISR that runs
+         * before the check would leave a stale token the next band would
+         * consume too early, shifting 8 rows). */
+        if (xSemaphoreTake(s_tx_done_sem, pdMS_TO_TICKS(BLIT_TX_TIMEOUT_MS))
+                != pdTRUE) {
+            drain_tx_done();
+            bsp_spi_bus_unlock();
+            xSemaphoreGive(s_lock);
+            ESP_LOGE(TAG, "draw_bitmap y=%d tx timeout", y0);
+            return ESP_ERR_TIMEOUT;
         }
     }
     bsp_spi_bus_unlock();
