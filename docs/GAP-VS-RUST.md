@@ -660,6 +660,39 @@ provisioning commit（2026-12-24，主机端构建验证完成，待设备验证
 - 待设备：重新烧录后核对 `mem[start..boot complete]` 内部 RAM 回升、
   主 HTTP 80 可达、SD/camera/BLE 初始化成功、屏幕颜色正确且表情完整。
 
+### 6.2u 设备第二轮验收：WakeNet 崩溃（PSRAM spinlock）+ 舵机真断电（2026-12-24，构建 + 主机测试验证完成）
+
+- **WakeNet 崩溃**：烧录 `b5db9a7`（内存+显示修复）后启动到 4861 ms
+  `Guru Meditation Error: Core 0 panic'ed (Interrupt wdt timeout on CPU0)`，
+  addr2line → `app_wake_word.c:148 drain_ring` → `spinlock_acquire`。
+  根因：`wake_state_t` 整体 `EXT_RAM_BSS_ATTR` 入 PSRAM，内嵌
+  `portMUX_TYPE ring_lock` 也在 PSRAM —— ESP32-S3 spinlock 必须内部 DRAM，
+  外部总线读自旋触发中断看门狗。**修复**：`ring_lock` 移出结构体为文件级
+  `static portMUX_TYPE s_ring_lock`（普通内部 .bss），三处
+  `taskENTER/EXIT_CRITICAL` 改用 `&s_ring_lock`；同时 `drain_ring` 栈
+  scratch 2560→512 采样（5 KiB→1 KiB，wake task 栈 4096 B），循环 drain
+  直到排空（`wake_ring_drain` 已支持部分 drain 保留最新样本）。
+  提交 `ba21e83`。
+- **舵机假断电**：`servo_enabled=false` 仍带电（servo 在动/发吵）。
+  根因：`bsp_py32_init` 无条件拉高 pin0；`app_head_init` disabled 分支
+  只跳过 init 不关电；disabled 分支 torque 释放条件
+  `bsp_servo_is_initialized()` 恒 false → 从不断电；`pre_reset_safe_stop`
+  的 torque-off 在 s_lock==NULL 时 INVALID_STATE。
+  **修复**：`bsp_py32_init` 只初始化设备/锁并置 pin0 低（安全默认）；
+  新增 `bsp_py32_set_servo_power(bool)`（读改写 pin0 DIR/PULLUP/OUT、
+  200 ms settle、更新 `/hardware/status`）；`app_head_init` disabled 分支
+  断电兜底；`app_head_set_enabled(false)` 先 torque-off 再断电；
+  `head_task` disabled 分支断电一次；`pre_reset_safe_stop` 加断电兜底；
+  `app_main` 在 settings 后、`app_head_init` 前按 `servo_enabled` 决定
+  电源。提交 `7da169a`。
+- 构建：`./build.sh build` 通过（`0x2473f0`，app 分区余 54%）。
+  主机测试全绿（face 102 / tracker 105 / desktop 101 / permission 34 /
+  render 14 / queue_item 3 / blufi / wake_framer / audio_queue / esp_now /
+  camera_frame）。
+- 待设备：重烧后核对无 WakeNet 崩溃、`/health` 正常、`/hardware/status`
+  `servo_power.enabled=false` 且舵机无动作/无噪声；切回 enabled=true 时
+  power on + torque on + 动作正常。
+
 ### 6.3 仍待实现
 
 - **P3d 视觉**：剩余为桌面 permission/render 的设备端观察（6.2r 待设备）
