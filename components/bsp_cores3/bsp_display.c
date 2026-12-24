@@ -313,11 +313,14 @@ static esp_err_t blit_bands(const uint16_t *frame, bool be_copy, const char *tag
     bsp_spi_bus_unlock();
     xSemaphoreGive(s_lock);
     if (++s_blit_calls % 32 == 0) {
-        HW_LOGI("display", "blit[%s] 32x copy=%lus mx=%lus dma=%lus mx=%lus to=%lu",
+        /* copy/dma: average per-blit total (30 bands each); bandmax: worst
+         * single band of copy then dma; to: cumulative per-band timeouts. */
+        HW_LOGI("display",
+                "blit[%s] copy=%lus dma=%lus bandmax %lus/%lus to=%lu",
                 tag,
                 (unsigned long)(s_blit_copy_sum / 32),
-                (unsigned long)s_blit_copy_max,
                 (unsigned long)(s_blit_dma_sum / 32),
+                (unsigned long)s_blit_copy_max,
                 (unsigned long)s_blit_dma_max,
                 (unsigned long)s_blit_timeouts);
         s_blit_copy_sum = s_blit_copy_max = 0;
