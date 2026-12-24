@@ -89,6 +89,9 @@ static bool s_sleep_torque_dropped;
  * (no UART driver, no frames on the wire). */
 static bool s_enabled = true;
 static bool s_disabled_torque_dropped;
+/* True once the servo power rail has been cut (master switch off at boot
+ * or toggled off at runtime). Guards the single physical shutdown. */
+static bool s_rail_off;
 static uint32_t s_last_cmd_ms;
 static float s_last_goal_pan;
 static float s_last_goal_tilt;
@@ -163,7 +166,8 @@ static void head_task(void *arg)
 
         xSemaphoreTake(s_lock, portMAX_DELAY);
 
-        /* ---- master servo switch off: stay silent, touch nothing ---- */
+        /* ---- master servo switch off: drop torque (if bus up), then
+         * cut the servo power rail so the servos cannot hold/hum ---- */
         if (!s_enabled) {
             s_hold_active = false;
             s_dance_active = false;
@@ -183,13 +187,37 @@ static void head_task(void *arg)
                              esp_err_to_name(te));
                 }
             }
+            /* Cut the rail once. Idempotent; if the bus was never up
+             * (off at boot) this is the only physical shutdown. */
+            if (!s_rail_off) {
+                esp_err_t pe = bsp_py32_set_servo_power(false);
+                if (pe == ESP_OK || pe == ESP_ERR_INVALID_STATE) {
+                    s_rail_off = true;
+                    ESP_LOGI(TAG, "head: servo switch off — power rail cut");
+                } else {
+                    ESP_LOGW(TAG, "head: servo power off failed: %s (retry next tick)",
+                             esp_err_to_name(pe));
+                }
+            }
             xSemaphoreGive(s_lock);
             continue;
         }
 
-        /* ---- switch back on: lazy bus init (if skipped at boot) or
-         * torque re-enable, then force a feedback re-anchor ---- */
-        if (s_disabled_torque_dropped || !bsp_servo_is_initialized()) {
+        /* ---- switch back on: raise the rail, lazy bus init (if skipped
+         * at boot) or torque re-enable, then force a feedback re-anchor ---- */
+        if (s_disabled_torque_dropped || !bsp_servo_is_initialized() ||
+            !s_rail_off) {
+            if (!s_rail_off) {
+                esp_err_t pe = bsp_py32_set_servo_power(true);
+                if (pe != ESP_OK) {
+                    ESP_LOGW(TAG, "head: servo power on failed: %s (retry next tick)",
+                             esp_err_to_name(pe));
+                    xSemaphoreGive(s_lock);
+                    continue;
+                }
+                s_rail_off = false;
+                ESP_LOGI(TAG, "head: servo power rail on");
+            }
             if (!bsp_servo_is_initialized()) {
                 esp_err_t ie = bsp_servo_init();
                 if (ie != ESP_OK) {
@@ -227,6 +255,8 @@ static void head_task(void *arg)
             s_last_cmd_ms = now;
             ESP_LOGI(TAG, "head: servo switch on — re-anchoring from feedback");
         }
+
+
 
         /* ---- operator sleep: drop torque once, touch nothing else ---- */
         if (s_sleeping) {
@@ -495,12 +525,32 @@ esp_err_t app_head_init(void)
      * channel keeps beating; it lazily initialises the bus if the switch
      * is turned back on at runtime. */
     if (s_enabled) {
+        /* Boot enabled: the caller (app_main) must have raised the rail
+         * and settled before app_head_init(). Guard anyway: if the rail is
+         * not up, raise it here before the bus init. */
+        if (s_rail_off) {
+            esp_err_t pe = bsp_py32_set_servo_power(true);
+            if (pe == ESP_OK) {
+                s_rail_off = false;
+                ESP_LOGI(TAG, "head: servo power rail on (boot)");
+            } else {
+                ESP_LOGW(TAG, "head: servo power on failed: %s", esp_err_to_name(pe));
+            }
+        }
         esp_err_t serr = bsp_servo_init();
         if (serr != ESP_OK) {
             ESP_LOGW(TAG, "servo init failed: %s", esp_err_to_name(serr));
         }
     } else {
-        ESP_LOGI(TAG, "head: servo switch off at boot — skipping servo init (silent)");
+        /* Boot disabled: cut the rail as the only physical shutdown (no
+         * bus was ever up, so torque-off would be INVALID_STATE). */
+        esp_err_t pe = bsp_py32_set_servo_power(false);
+        if (pe == ESP_OK || pe == ESP_ERR_INVALID_STATE) {
+            s_rail_off = true;
+        } else {
+            ESP_LOGW(TAG, "head: servo power off failed: %s", esp_err_to_name(pe));
+        }
+        ESP_LOGI(TAG, "head: servo switch off at boot — power rail cut, servo init skipped (silent)");
     }
     s_lock = xSemaphoreCreateMutex();
     if (s_lock == NULL) return ESP_ERR_NO_MEM;
@@ -734,9 +784,27 @@ void app_head_set_enabled(bool enabled)
             s_hold_active = false;
             s_dance_active = false;
             s_last_sent_valid = false;
+            /* Drop torque if the bus is up, then cut the rail so the
+             * servos cannot hold/hum. The head task will also do this if
+             * it sees the switch off, but do it here too for a prompt cut
+             * (and so the /hardware/status reflects it). */
+            if (bsp_servo_is_initialized() && !s_disabled_torque_dropped) {
+                (void)bsp_servo_set_torque(false);
+                s_disabled_torque_dropped = true;
+                s_torque_off = true;
+            }
+            if (!s_rail_off) {
+                esp_err_t pe = bsp_py32_set_servo_power(false);
+                if (pe == ESP_OK || pe == ESP_ERR_INVALID_STATE) {
+                    s_rail_off = true;
+                }
+            }
         } else {
             s_idle_next_ms = 0;
             s_last_cmd_ms = now_ms();
+            /* The head task raises the rail + lazy-inits + torque-on when
+             * it next runs; nothing to do synchronously here beyond flag
+             * clearing (the task owns the power-on ordering). */
         }
     }
     xSemaphoreGive(s_lock);

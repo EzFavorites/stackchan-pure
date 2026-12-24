@@ -31,7 +31,9 @@ static const char *TAG = "bsp/py32";
 #define LED_COUNT_MASK       0x3F
 #define LED_REFRESH_BIT      (1 << 6)
 #define SERVO_POWER_ATTEMPTS 4
-
+/* Rail settle after a power change: the servo rail has a bulk capacitor
+ * and needs a moment before torque/pose frames are safe. */
+#define SERVO_POWER_SETTLE_MS 200u
 static i2c_master_dev_handle_t s_dev;
 static SemaphoreHandle_t s_lock;
 static bsp_servo_power_status_t s_power;
@@ -87,28 +89,56 @@ esp_err_t bsp_py32_init(void)
     s_power.attempts = 0;
     s_power.settled = false;
 
+    /* Safe default: servo power pin LOW (off). The upper layer decides
+     * after reading settings whether to raise the rail; never energise
+     * servos here. */
     xSemaphoreTake(s_lock, portMAX_DELAY);
+    err = py32_config_output_pin(BSP_PY32_SERVO_POWER_PIN, false);
+    xSemaphoreGive(s_lock);
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "servo power pin init (off) failed: %s", esp_err_to_name(err));
+    }
+    ESP_LOGI(TAG, "PY32 ready, servo power default OFF (caller decides)");
+    return ESP_OK;
+}
+
+esp_err_t bsp_py32_set_servo_power(bool enable)
+{
+    if (s_dev == NULL || s_lock == NULL) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    esp_err_t err = ESP_OK;
+    /* Retry the write: the PY32 rail is shared with the LED fan-out and
+     * a transient I2C error must not leave the servos in an unknown state. */
     for (uint8_t attempt = 1; attempt <= SERVO_POWER_ATTEMPTS; ++attempt) {
         s_power.attempts = attempt;
-        err = py32_config_output_pin(BSP_PY32_SERVO_POWER_PIN, true);
-        if (err == ESP_OK) {
-            s_power.enabled = true;
-            break;
-        }
-        ESP_LOGW(TAG, "servo power enable attempt %u/%u failed: %s",
-                 attempt, SERVO_POWER_ATTEMPTS, esp_err_to_name(err));
+        err = py32_config_output_pin(BSP_PY32_SERVO_POWER_PIN, enable);
+        if (err == ESP_OK) break;
+        ESP_LOGW(TAG, "servo power %s attempt %u/%u failed: %s",
+                 enable ? "on" : "off", attempt, SERVO_POWER_ATTEMPTS,
+                 esp_err_to_name(err));
         vTaskDelay(pdMS_TO_TICKS(10));
+    }
+    if (err == ESP_OK) {
+        s_power.enabled = enable;
+        s_power.settled = false;
     }
     xSemaphoreGive(s_lock);
 
-    if (s_power.enabled) {
-        vTaskDelay(pdMS_TO_TICKS(60));
-        s_power.settled = true;
-        ESP_LOGI(TAG, "PY32 ready, servo power enabled (attempt %u)", s_power.attempts);
-    } else {
-        ESP_LOGW(TAG, "PY32 servo power enable incomplete — head may stay unpowered");
+    if (err == ESP_OK) {
+        /* Settle after the rail actually changes (the servo power rail has
+         * a bulk cap; give it a moment before torque/pose frames). */
+        vTaskDelay(pdMS_TO_TICKS(SERVO_POWER_SETTLE_MS));
+        if (enable) {
+            s_power.settled = true;
+            ESP_LOGI(TAG, "servo power ON (attempt %u)", s_power.attempts);
+        } else {
+            s_power.settled = true;
+            ESP_LOGI(TAG, "servo power OFF");
+        }
     }
-    return ESP_OK;
+    return err;
 }
 
 void bsp_py32_get_servo_power_status(bsp_servo_power_status_t *out)

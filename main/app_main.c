@@ -55,7 +55,11 @@ static void log_internal_heap(const char *where)
  * across the reset edge (bounded by the BSP UART write timeouts). */
 static void pre_reset_safe_stop(void)
 {
+    /* Release torque if the bus is up, and always cut the servo power
+     * rail so a reset can never leave the servos energised. bsp_servo_set_
+     * torque returns INVALID_STATE when never init'd — that's fine. */
     (void)bsp_servo_set_torque(false);
+    (void)bsp_py32_set_servo_power(false);
 }
 
 static void on_wifi_state(bool connected, const char *ip)
@@ -176,6 +180,17 @@ void app_main(void)
                  * when off, init skips bsp_servo_init() entirely (no UART
                  * driver, no torque/pose frames on the wire). */
                 app_head_set_enabled(hcfg->servo_enabled);
+                /* Decide the servo power rail from the persisted switch,
+                 * AFTER settings but BEFORE app_head_init(). When disabled
+                 * the rail stays/ is cut so the servos cannot hold or hum;
+                 * when enabled it is raised and settles before the bus is
+                 * initialised. bsp_py32_init() already left it off. */
+                esp_err_t perr = bsp_py32_set_servo_power(hcfg->servo_enabled);
+                if (perr != ESP_OK && !hcfg->servo_enabled) {
+                    /* Best-effort: an off-rail write failure must not stop
+                     * boot, but log it for the device audit. */
+                    ESP_LOGW(TAG, "servo power off failed: %s", esp_err_to_name(perr));
+                }
             }
             free(hcfg);
         }

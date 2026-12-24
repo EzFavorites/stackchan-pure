@@ -127,8 +127,15 @@ esp_err_t bsp_audio_mic_read(int16_t *out, size_t max_samples, size_t *out_count
 /* ------------------------------------------------------------------ */
 esp_err_t bsp_power_set_backlight(uint8_t brightness);
 
-/// PY32 init: raise the servo power rail (pin 0 HIGH).
+/// PY32 init: bring up the I2C device/lock and drive the servo power pin
+/// (pin 0) LOW as a safe default. It does NOT decide servo power; the
+/// upper layer calls bsp_py32_set_servo_power() after reading settings.
 esp_err_t bsp_py32_init(void);
+
+/// Drive the PY32 servo power rail (pin 0): true raises it (OUT=1),
+/// false lowers it (OUT=0). Read-modify-write so other pins' DIR/PULLUP/
+/// OUT bits are untouched. Idempotent; updates s_power for /hardware/status.
+esp_err_t bsp_py32_set_servo_power(bool enable);
 
 typedef struct {
     bool enabled;
