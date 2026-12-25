@@ -123,6 +123,13 @@ echo "== led/settings (new behavior controls) =="
     "$FIRMWARE_DIR/components/app_avatar/led_ring.c" \
     -lm -o "$OUT_DIR/test_led_settings"
 "$OUT_DIR/test_led_settings"
+echo "== head_planner (jerk-limited S-curve + idle drift) =="
+"$CC" -std=c11 -O2 -Wall -Wextra \
+    -I"$FIRMWARE_DIR/components/app_head/include" \
+    "$TESTS_DIR/test_head_planner.c" \
+    "$FIRMWARE_DIR/components/app_head/head_planner.c" \
+    -lm -o "$OUT_DIR/test_head_planner"
+"$OUT_DIR/test_head_planner"
 
 echo "== head rail recovery predicate =="
 "$CC" -std=c11 -O2 -Wall -Wextra \

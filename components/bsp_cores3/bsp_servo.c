@@ -98,7 +98,8 @@ static esp_err_t scs_write(uint8_t id, uint8_t addr, const uint8_t *data, uint8_
     return uart_wait_tx_done(BSP_SERVO_UART, pdMS_TO_TICKS(50));
 }
 
-static esp_err_t scs_write_pos(uint8_t id, uint16_t pos)
+static esp_err_t scs_write_pos(uint8_t id, uint16_t pos, uint16_t move_time_ms,
+                               uint16_t moving_speed)
 {
     /* SCSCL End=1: every 16-bit field (position / move time / speed) is
      * BIG-endian on the wire — same as Rust scservo `write_position`
@@ -109,8 +110,8 @@ static esp_err_t scs_write_pos(uint8_t id, uint16_t pos)
      * rest position" failure seen in the boot log. */
     uint8_t data[6] = {
         (uint8_t)(pos >> 8), (uint8_t)(pos & 0xFF),
-        (uint8_t)(SCS_MOVE_TIME_MS >> 8), (uint8_t)(SCS_MOVE_TIME_MS & 0xFF),
-        (uint8_t)(SCS_MOVE_SPEED >> 8), (uint8_t)(SCS_MOVE_SPEED & 0xFF),
+        (uint8_t)(move_time_ms >> 8), (uint8_t)(move_time_ms & 0xFF),
+        (uint8_t)(moving_speed >> 8), (uint8_t)(moving_speed & 0xFF),
     };
     return scs_write(id, SCSCL_GOAL_POSITION_L, data, sizeof(data));
 }
@@ -211,7 +212,47 @@ bool bsp_servo_is_initialized(void)
 {
     return s_lock != NULL;
 }
+/* Forward decl: anchor_at_boot writes the goal via the timed pose path. */
+esp_err_t bsp_servo_set_pose_timed(float pan_deg, float tilt_deg,
+                                   uint16_t move_time_ms, uint16_t moving_speed);
 
+/* Read the live encoder, write it back as the goal while torque is off,
+ * then enable torque. The goal write is accepted on the wire but produces
+ * no motion because the servo is de-energised; torque-on then holds the
+ * servo at the position it already occupies. This is the boot anchor and
+ * also the wake / re-enable re-anchor (same sequencing, no dash). */
+esp_err_t bsp_servo_anchor_at_boot(void)
+{
+    if (s_lock == NULL) {
+        HW_LOGW("servo", "anchor_at_boot: bus not initialised");
+        return ESP_ERR_INVALID_STATE;
+    }
+    float pan = 0.0f, tilt = 0.0f;
+    esp_err_t re = bsp_servo_read_pose(&pan, &tilt);
+    if (re != ESP_OK) {
+        HW_LOGW("servo", "anchor_at_boot: read pose failed: %s",
+                esp_err_to_name(re));
+        return re;
+    }
+    HW_LOGI("servo", "anchor_at_boot: torque off, encoders pan=%.1f tilt=%.1f",
+            pan, tilt);
+    esp_err_t we = bsp_servo_set_pose_timed(pan, tilt, SCS_MOVE_TIME_MS,
+                                            SCS_MOVE_SPEED);
+    if (we != ESP_OK) {
+        HW_LOGW("servo", "anchor_at_boot: goal write failed: %s",
+                esp_err_to_name(we));
+        return we;
+    }
+    esp_err_t te = bsp_servo_set_torque(true);
+    if (te != ESP_OK) {
+        HW_LOGW("servo", "anchor_at_boot: torque enable failed: %s",
+                esp_err_to_name(te));
+        return te;
+    }
+    HW_LOGI("servo", "anchor_at_boot: torque on, anchored at (%.1f, %.1f)",
+            pan, tilt);
+    return ESP_OK;
+}
 esp_err_t bsp_servo_init(void)
 {
     if (s_lock != NULL) {
@@ -241,15 +282,13 @@ esp_err_t bsp_servo_init(void)
     }
     HW_LOGI("servo", "init: SCSCL bus ready (UART1 %d baud, TX=%d RX=%d)",
             BSP_SERVO_BAUD, BSP_SERVO_TX_GPIO, BSP_SERVO_RX_GPIO);
-    /* Torque must be enabled explicitly: factory defaults and some kits
-     * ship with torque off, in which case position writes are accepted on
-     * the wire but produce no motion (see Rust board.rs enable_torque).
-     * Do NOT write a goal pose here: the head starts at an arbitrary
-     * physical angle after power-up, so the head task must first read the
-     * encoders (bsp_servo_read_pose) and anchor its planner there. A blind
-     * (0,0) write here is exactly the full-speed power-up dash that spiked
-     * servo current and dropped the USB-Serial-JTAG link. */
-    (void)bsp_servo_set_torque(true);
+    /* Torque is intentionally NOT enabled here. Boot anchoring is the
+     * head task's job (bsp_servo_anchor_at_boot): read the live encoders
+     * while the bus is de-energised, write that position back as the goal
+     * (no motion), then enable torque. Enabling torque here would let the
+     * servo hold an un-anchored angle and dash to the first commanded goal
+     * at max speed — the exact power-up twitch / servo whine this change
+     * removes (see app_head boot-anchor + grace). */
     return ESP_OK;
 }
 
@@ -319,6 +358,13 @@ esp_err_t bsp_servo_read_status(bsp_servo_status_t *out)
 
 esp_err_t bsp_servo_set_pose(float pan_deg, float tilt_deg)
 {
+    return bsp_servo_set_pose_timed(pan_deg, tilt_deg, SCS_MOVE_TIME_MS,
+                                    SCS_MOVE_SPEED);
+}
+
+esp_err_t bsp_servo_set_pose_timed(float pan_deg, float tilt_deg,
+                                   uint16_t move_time_ms, uint16_t moving_speed)
+{
     if (s_lock == NULL) {
         HW_LOGW("servo", "set_pose(%.1f,%.1f) rejected: bus not initialised",
                 pan_deg, tilt_deg);
@@ -337,16 +383,17 @@ esp_err_t bsp_servo_set_pose(float pan_deg, float tilt_deg)
     uint16_t pitch = angle_to_raw(tilt_deg, s_tilt_trim_deg);
 
     xSemaphoreTake(s_lock, portMAX_DELAY);
-    esp_err_t e1 = scs_write_pos(BSP_SERVO_YAW_ID, yaw);
-    esp_err_t e2 = scs_write_pos(BSP_SERVO_PITCH_ID, pitch);
+    esp_err_t e1 = scs_write_pos(BSP_SERVO_YAW_ID, yaw, move_time_ms, moving_speed);
+    esp_err_t e2 = scs_write_pos(BSP_SERVO_PITCH_ID, pitch, move_time_ms, moving_speed);
     xSemaphoreGive(s_lock);
 
     /* Rate-limited (10 Hz) — the head planner calls this at 50 Hz. */
     if ((now_ms() - s_last_pose_log_ms) >= 100u) {
         s_last_pose_log_ms = now_ms();
-        HW_LOGI("servo", "set_pose(pan=%.1f tilt=%.1f) -> yaw=%u pitch=%u (%s/%s)",
-                pan_deg, tilt_deg, yaw, pitch,
-                esp_err_to_name(e1), esp_err_to_name(e2));
+        HW_LOGI("servo", "set_pose(pan=%.1f tilt=%.1f t=%u v=%u) -> yaw=%u pitch=%u (%s/%s)",
+                pan_deg, tilt_deg, (unsigned)move_time_ms, (unsigned)moving_speed,
+                yaw, pitch, esp_err_to_name(e1), esp_err_to_name(e2));
     }
     return (e1 == ESP_OK && e2 == ESP_OK) ? ESP_OK : ESP_FAIL;
 }
+
