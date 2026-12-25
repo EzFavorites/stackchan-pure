@@ -245,10 +245,13 @@ static void camera_task(void *arg)
          * speed (busy loop) while the DVP worker also spins -> the IDLE
          * task starves and TaskWdt resets the system. Count it on the
          * same s_consec_fails / CAM_STOP_ON_FAIL path so the stream is
-         * stopped and backed off instead of spinning forever. */
-        bool frame_bad = (err != ESP_OK) || (len < CAMERA_FRAME_BYTES);
-        if (frame_bad) {
-            bool short_frame = (err == ESP_OK);
+         * stopped and backed off instead of spinning forever.
+         * The rule lives in camera_frame_classify() so the truncation
+         * semantics are host-testable (tests/test_camera_frame.c). */
+        camera_frame_verdict_t verdict =
+            camera_frame_classify(err, len, CAMERA_FRAME_BYTES);
+        if (verdict != CAMERA_FRAME_GOOD) {
+            bool short_frame = (verdict == CAMERA_FRAME_TRUNCATED);
             if (short_frame) {
                 /* Truncated frame: fetch held the buffer; return it to
                  * the DVP before stopping or delaying. */

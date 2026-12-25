@@ -73,9 +73,16 @@ if [ -n "${ESP_PORT:-}" ]; then
     DEV_ARGS+=(--device "$ESP_PORT:/dev/ttyUSB0")
 fi
 
-HAS_BUILD=0
+# Any invocation that COMPILES firmware needs the managed-driver patch in
+# place first: `build` and `flash` both run a reconfigure, and a reconfigure
+# re-extracts managed_components/ (gitignored) from the .idf_components cache.
+# `idf.py flash` reconfigures internally, so `./build.sh flash` alone would
+# otherwise compile and flash the UNPATCHED driver.
+COMPILES=0
 for a in "$@"; do
-    [ "$a" = "build" ] && HAS_BUILD=1
+    case "$a" in
+        build|flash|all) COMPILES=1 ;;
+    esac
 done
 
 docker_run() {
@@ -88,11 +95,13 @@ docker_run() {
         "$IMAGE" "$@"
 }
 
-if [ "$HAS_BUILD" = 1 ]; then
-    # A reconfigure re-extracts managed_components/ from the .idf_components
-    # cache (gitignored), so the managed DVP driver fix must be re-applied
-    # between reconfigure and build. The patch script verifies its target by
-    # content hash and is a no-op when already applied.
+if [ "$COMPILES" = 1 ]; then
+    # reconfigure (may re-extract managed_components/) -> apply the patch ->
+    # run the requested idf.py actions. The patch script verifies its target
+    # by content hash and is a no-op when already applied, so this is safe
+    # for `build`, `flash`, and `build flash` alike. The explicit reconfigure
+    # also guarantees the later `flash` sees no pending reconfigure that could
+    # re-extract the pristine component.
     docker_run bash -c '
         set -euo pipefail
         idf.py reconfigure
@@ -100,15 +109,15 @@ if [ "$HAS_BUILD" = 1 ]; then
         idf.py "$@"
     ' _ "$@"
 else
-    # Non-build invocations (menuconfig, flash, monitor, ...) run idf.py as-is.
+    # Non-compiling invocations (menuconfig, size, clean, ...) run idf.py as-is.
     docker_run idf.py "$@"
 fi
 
 # --- Internal RAM budget guard ------------------------------------------
-# After any `build`, verify the static internal DRAM budget on the host
-# (the container mounts $PROJECT_DIR as /project, so build/ is visible here).
-# See docs/MEMORY.md.
-if [ "$HAS_BUILD" = 1 ]; then
+# After any compiling invocation, verify the static internal DRAM budget on
+# the host (the container mounts $PROJECT_DIR as /project, so build/ is
+# visible here). See docs/MEMORY.md.
+if [ "$COMPILES" = 1 ]; then
     ELF="$PROJECT_DIR/build/stackchan_c.elf"
     if [ -f "$ELF" ]; then
         python3 "$PROJECT_DIR/tools/check_mem_budget.py" "$ELF"

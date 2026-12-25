@@ -24,36 +24,39 @@ static void test_frame_constants(void)
 
 static void test_classify(void)
 {
-    /* Full frame: done, no error, exactly frame_bytes -> GOOD. */
-    check(camera_frame_classify(true, false, CAMERA_FRAME_BYTES,
+    /* A full frame is the only GOOD verdict. */
+    check(camera_frame_classify(ESP_OK, CAMERA_FRAME_BYTES,
                                 CAMERA_FRAME_BYTES) == CAMERA_FRAME_GOOD,
           "full frame good");
 
-    /* The observed DVP defect: one DMA half per frame (15360 B of 153600). */
-    check(camera_frame_classify(true, false, 15360, CAMERA_FRAME_BYTES) ==
+    /* The defect this branch fixes: GDMA halted after one DMA half, so the
+     * DVP delivered 15360 of 153600 bytes with ESP_OK. It must NOT classify
+     * GOOD, or app_camera would blit a garbage frame at full speed while the
+     * DVP task churns and IDLE starves (TaskWdt reset loop). */
+    check(camera_frame_classify(ESP_OK, 15360, CAMERA_FRAME_BYTES) ==
               CAMERA_FRAME_TRUNCATED,
           "15360-byte frame truncated");
 
-    /* Zero bytesused: empty (would otherwise be mistaken for a full buffer
-     * by a bytesused!=0 ? bytesused : buflen fallback). */
-    check(camera_frame_classify(true, false, 0, CAMERA_FRAME_BYTES) ==
-              CAMERA_FRAME_EMPTY,
-          "empty frame");
+    /* Zero-length and just-short frames are truncation too, not GOOD. */
+    check(camera_frame_classify(ESP_OK, 0, CAMERA_FRAME_BYTES) ==
+              CAMERA_FRAME_TRUNCATED,
+          "zero-length frame truncated");
+    check(camera_frame_classify(ESP_OK, CAMERA_FRAME_BYTES - 2,
+                                CAMERA_FRAME_BYTES) == CAMERA_FRAME_TRUNCATED,
+          "one pixel short truncated");
 
-    /* Oversized is clamped upstream, but classify it distinctly if it leaks. */
-    check(camera_frame_classify(true, false, CAMERA_FRAME_BYTES + 1,
-                                CAMERA_FRAME_BYTES) == CAMERA_FRAME_OVERSIZED,
-          "oversized frame");
-
-    /* Error flag dominates any size. */
-    check(camera_frame_classify(true, true, CAMERA_FRAME_BYTES,
-                                CAMERA_FRAME_BYTES) == CAMERA_FRAME_ERROR,
-          "error flag -> error");
-
-    /* Not-done dominates even at full size. */
-    check(camera_frame_classify(false, false, CAMERA_FRAME_BYTES,
-                                CAMERA_FRAME_BYTES) == CAMERA_FRAME_ERROR,
-          "not done -> error");
+    /* Fetch errors dominate the length: no buffer is held on those paths.
+     * (ESP_FAIL = DQBUF timeout / unknown buffer, ESP_ERR_INVALID_STATE =
+     * fd closed or stream stopped, ESP_ERR_INVALID_ARG.) */
+    check(camera_frame_classify(ESP_FAIL, CAMERA_FRAME_BYTES,
+                                CAMERA_FRAME_BYTES) == CAMERA_FRAME_FETCH_ERROR,
+          "DQBUF timeout -> fetch error");
+    check(camera_frame_classify(ESP_ERR_INVALID_STATE, 0,
+                                CAMERA_FRAME_BYTES) == CAMERA_FRAME_FETCH_ERROR,
+          "stream stopped -> fetch error");
+    check(camera_frame_classify(ESP_FAIL, 0, CAMERA_FRAME_BYTES) ==
+              CAMERA_FRAME_FETCH_ERROR,
+          "error with stale zero len -> fetch error");
 }
 
 static void test_be_to_native_known_colors(void)
