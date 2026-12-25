@@ -30,6 +30,9 @@ typedef struct {
 esp_err_t bsp_py32_set_servo_power(bool enable);
 void bsp_py32_get_servo_power_status(bsp_servo_power_status_t *out);
 esp_err_t bsp_servo_init(void);
+esp_err_t bsp_servo_anchor_at_boot(void);
+esp_err_t bsp_servo_set_pose_timed(float pan_deg, float tilt_deg,
+                                   uint16_t move_time_ms, uint16_t moving_speed);
 esp_err_t bsp_servo_set_torque(bool enabled);
 bool bsp_servo_is_initialized(void);
 esp_err_t bsp_servo_set_pose(float pan_deg, float tilt_deg);

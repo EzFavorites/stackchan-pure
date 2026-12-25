@@ -25,6 +25,7 @@ typedef struct {
     int pose_calls;
     bool rail_settled;   /* st.settled returned to app_head_init */
     bool rail_enabled;   /* st.enabled returned to app_head_init */
+    int anchor_calls;    /* bsp_servo_anchor_at_boot() calls */
 } head_bsp_fakes_t;
 
 extern head_bsp_fakes_t head_fakes;
