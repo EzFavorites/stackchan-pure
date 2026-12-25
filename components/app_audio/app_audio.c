@@ -3,6 +3,7 @@
 #include "app_sensors.h"
 #include "assets.h"
 #include "audio_queue.h"
+#include "audio_priority.h"
 #include "bsp_cores3.h"
 
 #include "esp_attr.h"
@@ -575,7 +576,10 @@ esp_err_t app_audio_play_phrase_priority(const char *phrase, const char *locale,
 
 esp_err_t app_audio_play_phrase(const char *phrase, const char *locale)
 {
-    return app_audio_play_phrase_priority(phrase, locale, APP_AUDIO_PRIORITY_NORMAL);
+    /* Barge-in chirps get IMPORTANT so they preempt a normal reply that is
+     * already playing; baked TTS phrases / the probe stay NORMAL. */
+    return app_audio_play_phrase_priority(phrase, locale,
+                                          app_audio_priority_for_phrase(phrase));
 }
 
 esp_err_t app_audio_set_volume_pct(int percent)

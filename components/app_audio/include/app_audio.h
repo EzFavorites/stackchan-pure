@@ -15,8 +15,11 @@ esp_err_t app_audio_init(void);
 
 /// Request playback of a baked phrase. Queued; the playback task owns the
 /// actual write. Returns ESP_OK once the request is accepted, not when
-/// playback finishes. Default priority is NORMAL (mirrors Rust
-/// `Utterance::phrase` / `RemoteCommand::Speak`).
+/// playback finishes. Priority is chosen per phrase by
+/// `app_audio_priority_for_phrase()` (audio_priority.h): the barge-in SFX
+/// (wake_chirp / pickup_chirp / startle_chirp / low_battery_chirp /
+/// camera_mode_*_chirp) are IMPORTANT so they preempt a playing reply, and
+/// baked TTS phrases plus the `__probe__` pseudo-phrase are NORMAL.
 esp_err_t app_audio_play_phrase(const char *phrase, const char *locale);
 
 /// Same as `app_audio_play_phrase` with an explicit preemption rank.

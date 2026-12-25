@@ -41,6 +41,7 @@ echo "== audio_queue =="
     -I"$FIRMWARE_DIR/components/app_audio/include" \
     "$TESTS_DIR/test_audio_queue.c" \
     "$FIRMWARE_DIR/components/app_audio/audio_queue.c" \
+    "$FIRMWARE_DIR/components/app_audio/audio_priority.c" \
     -o "$OUT_DIR/test_audio_queue"
 "$OUT_DIR/test_audio_queue"
 
