@@ -816,46 +816,53 @@ void app_head_set_enabled(bool enabled)
         return;
     }
     xSemaphoreTake(s_lock, portMAX_DELAY);
-    if (s_enabled != enabled) {
-        s_enabled = enabled;
-        if (!enabled) {
-            s_hold_active = false;
-            s_dance_active = false;
-            s_last_sent_valid = false;
-            /* Drop torque if the bus is up so the servos cannot hold
-             * (bounded UART timeouts, cheap under s_lock). The rail cut
-             * below is the slow path: ~200 ms settle, so it runs OUTSIDE
-             * s_lock — camera/http/avatar callers of app_head_* must not
-             * be blocked that long. */
-            if (bsp_servo_is_initialized() && !s_disabled_torque_dropped) {
-                (void)bsp_servo_set_torque(false);
-                s_disabled_torque_dropped = true;
-                s_torque_off = true;
-            }
-        }
+    /* Idempotent call (same state as already set): nothing to do. MUST
+     * release the lock — a repeated app_head_set_enabled(false) from
+     * app_core_init at boot used to skip the state-change block and return
+     * holding s_lock, deadlocking the head task until the WDT reset. */
+    if (s_enabled == enabled) {
         xSemaphoreGive(s_lock);
-        if (!enabled && !s_rail_off) {
-            /* Prompt cut for /hardware/status: drop the rail now (s_lock
-             * already released). If it fails or the switch flips back on
-             * mid-settle, the head task owns the retry on its next tick. */
-            esp_err_t pe = bsp_py32_set_servo_power(false);
-            if (pe == ESP_OK || pe == ESP_ERR_INVALID_STATE) {
-                xSemaphoreTake(s_lock, portMAX_DELAY);
-                s_rail_off = true;
-                xSemaphoreGive(s_lock);
-            } else {
-                ESP_LOGW(TAG, "head: servo power off failed: %s (task retries)",
-                         esp_err_to_name(pe));
-            }
-        } else if (enabled) {
-            xSemaphoreTake(s_lock, portMAX_DELAY);
-            s_idle_next_ms = 0;
-            s_last_cmd_ms = now_ms();
-            /* The head task raises the rail + lazy-inits + torque-on when
-             * it next runs; nothing to do synchronously here beyond flag
-             * clearing (the task owns the power-on ordering). */
-            xSemaphoreGive(s_lock);
+        return;
+    }
+    s_enabled = enabled;
+    if (!enabled) {
+        s_hold_active = false;
+        s_dance_active = false;
+        s_last_sent_valid = false;
+        /* Drop torque if the bus is up so the servos cannot hold
+         * (bounded UART timeouts, cheap under s_lock). The rail cut below
+         * is the slow path: ~200 ms settle, so it runs OUTSIDE s_lock —
+         * camera/http/avatar callers of app_head_* must not be blocked
+         * that long. */
+        if (bsp_servo_is_initialized() && !s_disabled_torque_dropped) {
+            (void)bsp_servo_set_torque(false);
+            s_disabled_torque_dropped = true;
+            s_torque_off = true;
         }
+    }
+    xSemaphoreGive(s_lock);
+
+    /* Slow rail cut / fast flag clearing run outside s_lock (see above).
+     * The head task owns the retry on its next tick if these fail or the
+     * switch flips again mid-settle. */
+    if (!enabled && !s_rail_off) {
+        esp_err_t pe = bsp_py32_set_servo_power(false);
+        if (pe == ESP_OK || pe == ESP_ERR_INVALID_STATE) {
+            xSemaphoreTake(s_lock, portMAX_DELAY);
+            s_rail_off = true;
+            xSemaphoreGive(s_lock);
+        } else {
+            ESP_LOGW(TAG, "head: servo power off failed: %s (task retries)",
+                     esp_err_to_name(pe));
+        }
+    } else if (enabled) {
+        xSemaphoreTake(s_lock, portMAX_DELAY);
+        s_idle_next_ms = 0;
+        s_last_cmd_ms = now_ms();
+        /* The head task raises the rail + lazy-inits + torque-on when it
+         * next runs; nothing to do synchronously here beyond flag clearing
+         * (the task owns the power-on ordering). */
+        xSemaphoreGive(s_lock);
     }
 }
 
