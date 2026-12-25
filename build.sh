@@ -73,27 +73,46 @@ if [ -n "${ESP_PORT:-}" ]; then
     DEV_ARGS+=(--device "$ESP_PORT:/dev/ttyUSB0")
 fi
 
-"$DOCKER" run --rm -i \
-    ${DEV_ARGS[@]+"${DEV_ARGS[@]}"} \
-    -v "$PROJECT_DIR:/project" \
-    -v "$PROJECT_DIR/.idf_components:/root/.cache/idf_components" \
-    -w /project \
-    -e IDF_COMPONENT_CACHE_PATH=/root/.cache/idf_components \
-    "$IMAGE" \
-    idf.py "$@"
+HAS_BUILD=0
+for a in "$@"; do
+    [ "$a" = "build" ] && HAS_BUILD=1
+done
+
+docker_run() {
+    "$DOCKER" run --rm -i \
+        ${DEV_ARGS[@]+"${DEV_ARGS[@]}"} \
+        -v "$PROJECT_DIR:/project" \
+        -v "$PROJECT_DIR/.idf_components:/root/.cache/idf_components" \
+        -w /project \
+        -e IDF_COMPONENT_CACHE_PATH=/root/.cache/idf_components \
+        "$IMAGE" "$@"
+}
+
+if [ "$HAS_BUILD" = 1 ]; then
+    # A reconfigure re-extracts managed_components/ from the .idf_components
+    # cache (gitignored), so the managed DVP driver fix must be re-applied
+    # between reconfigure and build. The patch script verifies its target by
+    # content hash and is a no-op when already applied.
+    docker_run bash -c '
+        set -euo pipefail
+        idf.py reconfigure
+        bash /project/tools/apply_managed_patches.sh
+        idf.py "$@"
+    ' _ "$@"
+else
+    # Non-build invocations (menuconfig, flash, monitor, ...) run idf.py as-is.
+    docker_run idf.py "$@"
+fi
 
 # --- Internal RAM budget guard ------------------------------------------
 # After any `build`, verify the static internal DRAM budget on the host
 # (the container mounts $PROJECT_DIR as /project, so build/ is visible here).
 # See docs/MEMORY.md.
-for a in "$@"; do
-    if [ "$a" = "build" ]; then
-        ELF="$PROJECT_DIR/build/stackchan_c.elf"
-        if [ -f "$ELF" ]; then
-            python3 "$PROJECT_DIR/tools/check_mem_budget.py" "$ELF"
-        else
-            echo "warning: $ELF not found; skipping mem budget guard" >&2
-        fi
-        break
+if [ "$HAS_BUILD" = 1 ]; then
+    ELF="$PROJECT_DIR/build/stackchan_c.elf"
+    if [ -f "$ELF" ]; then
+        python3 "$PROJECT_DIR/tools/check_mem_budget.py" "$ELF"
+    else
+        echo "warning: $ELF not found; skipping mem budget guard" >&2
     fi
-done
+fi

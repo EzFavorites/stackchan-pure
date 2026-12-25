@@ -21,6 +21,27 @@ extern "C" {
  * Pure-C, host-testable. */
 void camera_frame_be_to_native(const uint8_t *src, uint16_t *dst, size_t pixels);
 
+/* Verdict of one dequeue result from the camera (V4L2 DVP pipeline).
+ * Pure-C, host-testable: mirrors the bsp_camera_fetch()/app_camera.c
+ * classification of (done flag, error flag, bytesused) against the
+ * expected frame size. A full frame is CAMERA_FRAME_BYTES; the DVP driver
+ * defect that truncated each frame to one DMA half (15360 B) is what
+ * CAMERA_FRAME_TRUNCATED detects. */
+typedef enum {
+    CAMERA_FRAME_GOOD = 0,      /* done && !error && bytesused == frame_bytes */
+    CAMERA_FRAME_TRUNCATED,     /* done && !error && 0 < bytesused < frame_bytes */
+    CAMERA_FRAME_OVERSIZED,     /* done && !error && bytesused > frame_bytes */
+    CAMERA_FRAME_EMPTY,         /* done && !error && bytesused == 0 */
+    CAMERA_FRAME_ERROR,         /* error flag, or !done */
+} camera_frame_verdict_t;
+
+/* Classify a camera buffer dequeue result. `done`/`error` are the V4L2
+ * DONE/ERROR flags, `bytesused` the received size, `frame_bytes` the
+ * expected full-frame size. */
+camera_frame_verdict_t camera_frame_classify(bool done, bool error,
+                                             size_t bytesused,
+                                             size_t frame_bytes);
+
 /* Luminance summary of a packed RGB565 big-endian frame (GC0308 DVP output).
  * Used to split a dark/grey-preview defect (low min/max, tight spread) from a
  * blit/luma bug (normal spread). Pure-C, host-testable. */

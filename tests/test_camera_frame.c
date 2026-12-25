@@ -22,6 +22,40 @@ static void test_frame_constants(void)
     check(CAMERA_FRAME_BYTES == 320u * 240u * 2u, "bytes 153600");
 }
 
+static void test_classify(void)
+{
+    /* Full frame: done, no error, exactly frame_bytes -> GOOD. */
+    check(camera_frame_classify(true, false, CAMERA_FRAME_BYTES,
+                                CAMERA_FRAME_BYTES) == CAMERA_FRAME_GOOD,
+          "full frame good");
+
+    /* The observed DVP defect: one DMA half per frame (15360 B of 153600). */
+    check(camera_frame_classify(true, false, 15360, CAMERA_FRAME_BYTES) ==
+              CAMERA_FRAME_TRUNCATED,
+          "15360-byte frame truncated");
+
+    /* Zero bytesused: empty (would otherwise be mistaken for a full buffer
+     * by a bytesused!=0 ? bytesused : buflen fallback). */
+    check(camera_frame_classify(true, false, 0, CAMERA_FRAME_BYTES) ==
+              CAMERA_FRAME_EMPTY,
+          "empty frame");
+
+    /* Oversized is clamped upstream, but classify it distinctly if it leaks. */
+    check(camera_frame_classify(true, false, CAMERA_FRAME_BYTES + 1,
+                                CAMERA_FRAME_BYTES) == CAMERA_FRAME_OVERSIZED,
+          "oversized frame");
+
+    /* Error flag dominates any size. */
+    check(camera_frame_classify(true, true, CAMERA_FRAME_BYTES,
+                                CAMERA_FRAME_BYTES) == CAMERA_FRAME_ERROR,
+          "error flag -> error");
+
+    /* Not-done dominates even at full size. */
+    check(camera_frame_classify(false, false, CAMERA_FRAME_BYTES,
+                                CAMERA_FRAME_BYTES) == CAMERA_FRAME_ERROR,
+          "not done -> error");
+}
+
 static void test_be_to_native_known_colors(void)
 {
     /* RGB565 big-endian bytes: red F8 00, green 07 E0, blue 00 1F, white FF FF. */
@@ -145,6 +179,7 @@ int main(void)
     test_stats_known_colors();
     test_stats_dark_vs_bright();
     test_stats_null_safe();
+    test_classify();
     if (failures == 0) {
         printf("PASS: all camera_frame tests\n");
         return 0;
