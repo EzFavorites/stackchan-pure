@@ -131,4 +131,13 @@ echo "== head rail recovery predicate =="
     -o "$OUT_DIR/test_head_rail"
 "$OUT_DIR/test_head_rail"
 
+echo "== head lock (idempotent set_enabled) =="
+"$CC" -std=c11 -O2 -Wall -Wextra \
+    -I"$TESTS_DIR/host_stubs" \
+    -I"$FIRMWARE_DIR/components/app_head/include" \
+    -I"$FIRMWARE_DIR/components/app_head" \
+    "$TESTS_DIR/test_head_lock.c" \
+    -lm -o "$OUT_DIR/test_head_lock"
+"$OUT_DIR/test_head_lock"
+
 echo "all host tests passed"
