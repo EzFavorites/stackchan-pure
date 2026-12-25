@@ -1,4 +1,5 @@
 #include "app_head.h"
+#include "head_rail.h"
 #include "app_health.h"
 #include "bsp_cores3.h"
 
@@ -90,8 +91,10 @@ static bool s_sleep_torque_dropped;
 static bool s_enabled = true;
 static bool s_disabled_torque_dropped;
 /* True once the servo power rail has been cut (master switch off at boot
- * or toggled off at runtime). Guards the single physical shutdown. */
-static bool s_rail_off;
+ * or toggled off at runtime). Guards the single physical shutdown. The
+ * BSP drives the rail LOW at init, so the boot truth is rail OFF; the
+ * caller (app_main) raises it only after settings confirmed enabled. */
+static bool s_rail_off = true;
 static uint32_t s_last_cmd_ms;
 static float s_last_goal_pan;
 static float s_last_goal_tilt;
@@ -205,9 +208,10 @@ static void head_task(void *arg)
 
         /* ---- switch back on: raise the rail, lazy bus init (if skipped
          * at boot) or torque re-enable, then force a feedback re-anchor ---- */
-        if (s_disabled_torque_dropped || !bsp_servo_is_initialized() ||
-            !s_rail_off) {
-            if (!s_rail_off) {
+        if (head_enabled_needs_recovery(s_disabled_torque_dropped,
+                                        bsp_servo_is_initialized(),
+                                        s_rail_off)) {
+            if (s_rail_off) {
                 esp_err_t pe = bsp_py32_set_servo_power(true);
                 if (pe != ESP_OK) {
                     ESP_LOGW(TAG, "head: servo power on failed: %s (retry next tick)",
@@ -526,20 +530,33 @@ esp_err_t app_head_init(void)
      * is turned back on at runtime. */
     if (s_enabled) {
         /* Boot enabled: the caller (app_main) must have raised the rail
-         * and settled before app_head_init(). Guard anyway: if the rail is
-         * not up, raise it here before the bus init. */
+         * and settled before app_head_init(). Adopt the BSP's live rail
+         * state so a successful raise is not repeated (idempotent but a
+         * redundant 200 ms settle), and only initialise the bus once the
+         * rail is actually up — never call bsp_servo_init() on a bus the
+         * PY32 has not energised. If the raise failed (or was never done,
+         * e.g. settings read failed and the fail-safe dropped the rail)
+         * the head task retries it on demand. */
+        bsp_servo_power_status_t st;
+        bsp_py32_get_servo_power_status(&st);
+        if (st.enabled && st.settled) {
+            s_rail_off = false;
+        }
         if (s_rail_off) {
             esp_err_t pe = bsp_py32_set_servo_power(true);
             if (pe == ESP_OK) {
                 s_rail_off = false;
                 ESP_LOGI(TAG, "head: servo power rail on (boot)");
             } else {
-                ESP_LOGW(TAG, "head: servo power on failed: %s", esp_err_to_name(pe));
+                ESP_LOGW(TAG, "head: servo power on failed: %s (head task retries)",
+                         esp_err_to_name(pe));
             }
         }
-        esp_err_t serr = bsp_servo_init();
-        if (serr != ESP_OK) {
-            ESP_LOGW(TAG, "servo init failed: %s", esp_err_to_name(serr));
+        if (!s_rail_off) {
+            esp_err_t serr = bsp_servo_init();
+            if (serr != ESP_OK) {
+                ESP_LOGW(TAG, "servo init failed: %s", esp_err_to_name(serr));
+            }
         }
     } else {
         /* Boot disabled: cut the rail as the only physical shutdown (no
