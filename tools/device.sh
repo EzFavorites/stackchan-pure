@@ -251,7 +251,7 @@ cmd_preflight() {
         anyport=1
         holder=""
         if command -v lsof >/dev/null 2>&1; then
-            holder="$(lsof -nP "$p" 2>/dev/null | tail -n +2 | awk '{print $1, $2}' | sort -u | tr '\n' ' ')"
+            holder="$(lsof -nP "$p" 2>/dev/null | tail -n +2 | awk '{print $1, $2}' | sort -u | tr '\n' ' ' || true)"
         fi
         if [ -n "$holder" ]; then
             echo "  $p  OPEN BY: $holder"
@@ -269,9 +269,10 @@ cmd_preflight() {
     echo "--- ioreg IOUSB ---"
     local ioreg_out ioreg_children=0 ioreg_found=0
     ioreg_out="$(ioreg -p IOUSB 2>/dev/null || true)"
-    # Count device nodes *below* the root XHCI controllers (4+ spaces);
-    # the controllers themselves sit at 2 spaces and are not USB devices.
-    ioreg_children="$(printf '%s\n' "$ioreg_out" | grep -cE '^    +-o' || true)"
+    # Count real USB device nodes (exclude the root and the XHCI
+    # controllers themselves, which ioreg indents at the same level as
+    # the root's children).
+    ioreg_children="$(printf '%s\n' "$ioreg_out" | awk '/\+-o/ && !/Root|AppleT8122USBXHCI/ {n++} END{print n+0}')"
     if printf '%s\n' "$ioreg_out" | grep -qi 'USB JTAG\|serial debug\|0x303a\|Espressif'; then
         ioreg_found=1
         echo "  USB-Serial-JTAG / Espressif (vendor 0x303a) device present"
@@ -413,6 +414,10 @@ parts = [
     (0x0D000, "build/ota_data_initial.bin"),
     (0x20000, "build/stackchan_c.bin"),
 ]
+if os.path.isfile("build/srmodels/srmodels.bin"):
+    # Wake-word models partition (0xE00000): flash in the SAME connection
+    # so a wake-word enable after this flash actually has a model to load.
+    parts.append((0xE00000, "build/srmodels/srmodels.bin"))
 end = max(addr + os.path.getsize(path) for addr, path in parts)
 buf = bytearray(b"\xff" * end)
 for addr, path in parts:
