@@ -19,8 +19,6 @@
  * ID 1 = pan (yaw), ID 2 = tilt (pitch). Status Return Level = 0 -> no ACK.
  */
 
-static const char *TAG = "bsp/servo";
-
 #define SCS_INST_WRITE          0x03
 #define SCS_INST_READ           0x02
 #define SCSCL_GOAL_POSITION_L   42

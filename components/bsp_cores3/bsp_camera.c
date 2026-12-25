@@ -68,6 +68,20 @@ static void cleanup_partial(int fd)
     if (fd >= 0) {
         close(fd);
     }
+    s_fd = -1;
+}
+
+/* Tear down the DVP camera: STREAMOFF, unmap every mmap buffer and close
+ * the device node. Safe to call when never initialised (s_fd < 0). Used by
+ * app_camera when it cannot start its task, so a failed camera init does
+ * not leak the fd + ~150 KiB of PSRAM mappings. */
+void bsp_camera_deinit(void)
+{
+    if (s_fd < 0) {
+        return;
+    }
+    ESP_LOGI(TAG, "camera deinit");
+    cleanup_partial(s_fd);
 }
 
 esp_err_t bsp_camera_init(void)
@@ -264,6 +278,10 @@ esp_err_t bsp_camera_fetch(const uint8_t **data, size_t *len,
             return ESP_FAIL;
         }
         if (buf.index >= CAM_BUFFER_COUNT || s_buf[buf.index] == NULL) {
+            /* Dequeued an unknown / unmapped buffer: re-queue it so it is
+             * not permanently lost from the stream (otherwise the sensor
+             * pipeline starves and every later DQBUF times out). */
+            (void)ioctl(s_fd, VIDIOC_QBUF, &buf);
             return ESP_FAIL;
         }
         bool done = (buf.flags & V4L2_BUF_FLAG_DONE) != 0;

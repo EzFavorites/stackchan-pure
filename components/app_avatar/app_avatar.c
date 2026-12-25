@@ -266,12 +266,25 @@ esp_err_t app_avatar_init(void)
     apply_flags_locked();
 
     if (xTaskCreate(avatar_task, "app_avatar", 6144, NULL, 4, &s_task) != pdPASS) {
+        /* No render task: the canvas + shadow are unusable. Free them so a
+         * retry can reallocate, and drop the lock so init is idempotent. */
+        heap_caps_free(s_frame);
+        s_frame = NULL;
+        if (s_prev_frame != NULL) {
+            heap_caps_free(s_prev_frame);
+            s_prev_frame = NULL;
+        }
+        s_dirty.prev = NULL;
+        xSemaphoreGive(s_lock);
+        vSemaphoreDelete(s_lock);
+        s_lock = NULL;
         return ESP_FAIL;
     }
     ESP_LOGI(TAG, "avatar task started (palette=%s mood=%s geometry=%s)",
              s.palette, s.mood, s.geometry);
     return ESP_OK;
 }
+
 
 void app_avatar_get_blit_stats(app_avatar_blit_stats_t *out)
 {
@@ -569,9 +582,8 @@ void app_avatar_reset_holds(void)
     s.cycle_start = now_ms();
     if (s.dance_active) {
         had_dance = true;
-        free(s.dance_frames);
+        heap_caps_free(s.dance_frames);
         s.dance_frames = NULL;
-        s.dance_count = 0;
         s.dance_next = 0;
         s.dance_active = false;
         s.d_pan_set = false;
@@ -616,12 +628,21 @@ esp_err_t app_avatar_play_dance(const app_dance_kf_t *frames, size_t count)
 {
     if (s_lock == NULL) return ESP_ERR_INVALID_STATE;
     if (frames == NULL || count == 0 || count > APP_DANCE_MAX_KEYFRAMES) return ESP_ERR_INVALID_ARG;
-    app_dance_kf_t *copy = malloc(count * sizeof(app_dance_kf_t));
+    /* Up to 1024 keyframes (~52 KiB) — allocate PSRAM-first so a large
+     * script does not eat internal DRAM (mem budget is 56 KiB total).
+     * Fall back to the plain heap allocator when PSRAM is unavailable or
+     * full; the frame is freed with heap_caps_free below. */
+    size_t bytes = count * sizeof(app_dance_kf_t);
+    app_dance_kf_t *copy = (app_dance_kf_t *)heap_caps_malloc(
+        bytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (copy == NULL) {
+        copy = (app_dance_kf_t *)heap_caps_malloc(bytes, MALLOC_CAP_8BIT);
+    }
     if (copy == NULL) return ESP_ERR_NO_MEM;
-    memcpy(copy, frames, count * sizeof(app_dance_kf_t));
+    memcpy(copy, frames, bytes);
 
     xSemaphoreTake(s_lock, portMAX_DELAY);
-    free(s.dance_frames);
+    heap_caps_free(s.dance_frames);
     s.dance_frames = copy;
     s.dance_count = count;
     s.dance_next = 0;

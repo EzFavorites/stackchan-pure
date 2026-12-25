@@ -577,12 +577,28 @@ char *app_core_state_json(void)
     cJSON_AddNumberToObject(pose, "pan_deg", roundf(pan * 100.0f) / 100.0f);
     cJSON_AddNumberToObject(pose, "tilt_deg", roundf(tilt * 100.0f) / 100.0f);
     cJSON_AddItemToObject(root, "head_pose", pose);
-    cJSON_AddNullToObject(root, "head_actual");
+
+    bool actual_valid = false;
+    float actual_pan = 0.0f, actual_tilt = 0.0f;
+    app_head_get_actual(&actual_valid, &actual_pan, &actual_tilt);
+    if (actual_valid) {
+        cJSON *actual = cJSON_CreateObject();
+        cJSON_AddNumberToObject(actual, "pan_deg",
+                                roundf(actual_pan * 100.0f) / 100.0f);
+        cJSON_AddNumberToObject(actual, "tilt_deg",
+                                roundf(actual_tilt * 100.0f) / 100.0f);
+        cJSON_AddItemToObject(root, "head_actual", actual);
+    } else {
+        cJSON_AddNullToObject(root, "head_actual");
+    }
 
     cJSON *battery = cJSON_CreateObject();
     int pct = app_sensors_battery_percent();
     if (pct >= 0) cJSON_AddNumberToObject(battery, "percent", pct);
     else cJSON_AddNullToObject(battery, "percent");
+    /* No supply-voltage field exists in the sensor snapshot today; the
+     * ADC reports a quantised percentage only. Keep voltage_mv null and
+     * document that rather than inventing a source. */
     cJSON_AddNullToObject(battery, "voltage_mv");
     cJSON_AddItemToObject(root, "battery", battery);
 
