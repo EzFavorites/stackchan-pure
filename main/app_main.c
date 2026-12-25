@@ -390,14 +390,16 @@ void app_main(void)
     app_health_record(APP_EVENT_LIFECYCLE,
                       wifi_ok ? "boot: WiFi connected" : "boot: WiFi offline");
     log_internal_heap("boot complete");
-    /* docs/MEMORY.md §3 floor: internal free < 16 KiB at boot complete is
-     * a regression the /health endpoint now surfaces too. */
+    /* docs/MEMORY.md §3: at boot complete the control plane + supervisor
+     * need >= 32 KiB internal free; below that is a regression the /health
+     * endpoint surfaces too. The 16 KiB row is the runtime floor, not the
+     * boot target. */
     {
         size_t free_internal = heap_caps_get_free_size(MALLOC_CAP_INTERNAL);
-        if (free_internal < 16u * 1024u) {
+        if (free_internal < 32u * 1024u) {
             char msg[96];
             snprintf(msg, sizeof(msg),
-                     "mem: boot complete with %u KiB internal free (< 16 KiB floor)",
+                     "mem: boot complete with %u KiB internal free (< 32 KiB floor)",
                      (unsigned)(free_internal / 1024u));
             ESP_LOGW(TAG, "%s", msg);
             app_health_record(APP_EVENT_WARN, msg);

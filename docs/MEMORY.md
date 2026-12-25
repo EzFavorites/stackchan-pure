@@ -20,10 +20,10 @@ ESP32-S3 只有 512 KiB 内部 SRAM（部分被 cache/外设/ROM 占用）。实
 
 ## 1. 地址与段划分
 
-- 内部 DRAM：`.dram0.data`（0x3fca5200 起，基线 0x7f58 = 31.8 KiB）+ `.dram0.bss`（0x3fcad158 起，基线 0x5ec0 = 23.7 KiB）→ 基线静态内部合计 **55.5 KiB**。
+- 内部 DRAM：`.dram0.data`（0x3fca5200 起，当前 0x7f58 = 31.8 KiB）+ `.dram0.bss`（0x3fcad158 起，当前 0x54c8 = 21.2 KiB）→ 当前静态内部合计 **53.0 KiB**（6.2u 基线 55.5 KiB，见 §6 口径说明）。
 - 注意 `.dram0` 内也含 `.rodata.*`（基线 ≈5.0 KiB）与 BT/WiFi 预编译库（map 中经 `EXCLUDE_FILE` 排除，named 行求和偏小，**必须以段头行求和为准**）。
 - PSRAM：`.ext_ram.bss` 0x3c230000 起（基线 0x23798 = 145 KiB）；`.ext_ram.dummy` 0x3c000020（0x22ffe0，占位不实际占用）。
-- 静态内部总量以 elf 的 in-DRAM 地址窗口（`.dram0.data` 起点 ~ `.dram0.bss` 终点）内 B/D 符号求和为唯一权威口径，见 `tools/check_mem_budget.py`。
+- 静态内部总量**以 link-map 段头行求和为唯一权威口径**（`.dram0.data` + `.dram0.bss`），nm 的 in-DRAM B/D 符号和仅作交叉参考（会漏 `.rodata` 与预编译库静态，当前 ≈42.9 KiB vs 段头 53.0 KiB）。
 
 ## 2. 分层规则（新增/修改组件必须遵守）
 
@@ -43,7 +43,7 @@ ESP32-S3 只有 512 KiB 内部 SRAM（部分被 cache/外设/ROM 占用）。实
 
 | 指标 | 上限 | 违反动作 |
 |---|---|---|
-| 静态内部 `.data+.bss` | **≤48 KiB** | `check_mem_budget.py` fail（构建守卫） |
+| 静态内部 `.data+.bss` | **≤56 KiB**（WARN ≥52 KiB；口径 = link-map 段头行求和，见 §6） | 超 56 KiB：`check_mem_budget.py` fail；≥52 KiB：守卫 WARN（构建守卫） |
 | boot complete 内部 free | **≥32 KiB** | 启动日志 WARN + `app_health_record(APP_EVENT_WARN, …)` |
 | 运行期内部 free | **<16 KiB** | WARN + event |
 | 单静态符号 ≥4096 B | 必须 `.ext_ram.bss`；例外须登记进 `check_mem_budget.py` 的 `INTERNAL_BIG_ALLOWLIST` 并写明理由（当前：`band$0` = `esp_lcd_panel_draw_bitmap` 的 DMA 源；`sigmoid_table_5_8` = esp-sr 预编译库常量，本仓库不可重注解） | 守卫 fail |
@@ -73,10 +73,11 @@ ESP32-S3 只有 512 KiB 内部 SRAM（部分被 cache/外设/ROM 占用）。实
 ## 6. 构建期守卫
 `tools/check_mem_budget.py`（host 端 python3，由 `build.sh` 在 `build` 成功后调用）：
 
-1. `nm --print-size build/stackchan_c.elf` + 读 `build/stackchan_c.map` 的 `.dram0.data`/`.dram0.bss`/`.ext_ram.bss` 段头行（读实际地址，勿硬编码）。
-2. 内部 DRAM 窗口（`.dram0` 起点 ~ 终点）内 B/D 符号求和 → 静态内部总量，`>48 KiB` fail。
-3. 窗口内 ≥4096 B 的符号，若不在 `INTERNAL_BIG_ALLOWLIST`（DMA 源缓冲白名单，默认仅 `band$0`）→ fail；白名单新增须写明理由。
-4. 打印可读表格（段、符号、大小、类型、判定）。
+1. 读 `build/stackchan_c.map` 的 `.dram0.data`/`.dram0.bss`/`.ext_ram.bss` 段头行（读实际地址，勿硬编码）→ **静态内部总量以段头行求和为准**（`.dram0.data + .dram0.bss`；含 `.rodata` 与预编译库静态，nm 命名行会漏，故不作为口径）。当前值 53.0 KiB。
+2. 该段头总和 `>56 KiB` fail；`≥52 KiB` 打 WARN（不 fail，提醒已近上限）。
+3. 同时用 `nm --print-size` 列出窗口内 B/D 符号作为参考（当前符号和 ≈42.9 KiB）。
+4. 窗口内 ≥4096 B 的符号，若不在 `INTERNAL_BIG_ALLOWLIST`（DMA 源缓冲白名单，默认仅 `band$0`）→ fail；白名单新增须写明理由。
+5. 打印可读表格（段、符号、大小、类型、判定）。
 
 ## 7. 新增功能 checklist
 
