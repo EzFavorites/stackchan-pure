@@ -147,4 +147,7 @@ echo "== head lock (idempotent set_enabled) =="
     -lm -o "$OUT_DIR/test_head_lock"
 "$OUT_DIR/test_head_lock"
 
+echo "== device ops (device.sh / serial_guard) =="
+"$TESTS_DIR/test_device_ops.sh"
+
 echo "all host tests passed"

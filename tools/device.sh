@@ -20,9 +20,23 @@
 #   3. MONITOR/LOG must NOT use `-b usb-reset`: it connects but delivers no
 #      app console output. Use espflash monitor default reset + hard-reset.
 #   4. Flash and log are separate steps, never concurrent.
+#   5. NO RAW SERIAL OPEN. No pyserial/cat/docker direct serial access.
+#      pyserial's default dtr=True/rts=True on the ESP32-S3
+#      USB-Serial-JTAG port issues a USB reset at open() (the 2026-12-25
+#      incident: reset_reason=UsbReset, ioreg 0 children, kiri usb list
+#      empty). The ONLY allowed opening path is tools/serial_guard.py,
+#      which enforces dtr=False rts=False dsrdtr=False xonxoff=False and
+#      refuses an already-open port (ONE READER ONLY). Every subcommand
+#      below goes through it (require_port -> serial_guard.py check).
+#   6. PREFLIGHT BEFORE TOUCHING THE DEVICE. Run ./tools/device.sh
+#      preflight before flash/log/monitor; it reports USB presence
+#      (ioreg), Kiri passthrough, HTTP health and SD mount, and tells you
+#      the manual action (replug / power-cycle) when something is missing.
 #
 # USAGE
+#   ./tools/device.sh preflight [--strict]   # read-only health report
 #   ./tools/device.sh ports                 # list candidate serial ports
+#   ./tools/device.sh guard [PORT]          # refuse a busy port (ONE READER)
 #   ./tools/device.sh flash [PORT]          # 1 connection, all 4 partitions
 #   ./tools/device.sh log [SEC] [MODE] [PORT]
 #                                           # capture serial log to logs/*.log
@@ -35,16 +49,37 @@
 #   DOCKER         path to docker CLI (auto-detected, incl. Kiri.app)
 #   ESPFLASH       path to espflash (auto-detected from ~/export-esp.sh)
 #   LOG_DIR        log output dir (default: <project>/logs)
+#   DEVICE_IP      device HTTP IP (default 192.168.1.11)
+#   KIRI           path to kiri CLI (auto-detected)
 set -euo pipefail
 
 PROJECT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$PROJECT_DIR"
+GUARD="$PROJECT_DIR/tools/serial_guard.py"
 
 resolve_docker() {
     if [ -n "${DOCKER:-}" ] && [ -x "$DOCKER" ]; then echo "$DOCKER"; return; fi
     if command -v docker >/dev/null 2>&1; then command -v docker; return; fi
     local kiri="/Applications/Kiri.app/Contents/Resources/bin/docker"
     if [ -x "$kiri" ]; then echo "$kiri"; return; fi
+    return 1
+}
+
+# --- Kiri CLI discovery ------------------------------------------------
+resolve_kiri() {
+    if [ -n "${KIRI:-}" ] && [ -x "$KIRI" ]; then echo "$KIRI"; return; fi
+    if command -v kiri >/dev/null 2>&1; then command -v kiri; return; fi
+    if [ -x "$HOME/.kiri/bin/kiri" ]; then echo "$HOME/.kiri/bin/kiri"; return; fi
+    local app="/Applications/Kiri.app/Contents/Resources/bin"
+    if [ -x "$app/kiri" ]; then echo "$app/kiri"; return; fi
+    # Some Kiri installs expose kiri under the app Resources root.
+    local root="/Applications/Kiri.app/Contents/Resources"
+    if [ -d "$root" ]; then
+        local cand
+        for cand in "$root"/kiri "$root"/bin/kiri; do
+            [ -x "$cand" ] && { echo "$cand"; return; }
+        done
+    fi
     return 1
 }
 
@@ -79,6 +114,13 @@ detect_port() {
     printf '%s\n' "${found[0]}"
 }
 
+# Guard check: single-reader + no-DTR/RTS enforcement. This is the ONLY
+# allowed way to open the port; every command below routes through it.
+guard_check() {
+    local p="$1"
+    python3 "$GUARD" check "$p"
+}
+
 require_port() {
     local p="${1:-}"
     if [ -z "$p" ]; then
@@ -93,16 +135,80 @@ require_port() {
         exit 1
     fi
     # Refuse to run if another process already holds the port (DTR fight).
-    if command -v lsof >/dev/null 2>&1; then
-        local holder
-        holder="$(lsof -nP "$p" 2>/dev/null | tail -n +2 | awk '{print $1}' | sort -u | tr '\n' ' ')"
-        if [ -n "$holder" ]; then
-            echo "error: port '$p' is already open by: $holder" >&2
-            echo "       close the other reader first (ONE READER ONLY)." >&2
-            exit 1
-        fi
+    if ! guard_check "$p"; then
+        echo "error: port '$p' is already open or locked." >&2
+        echo "       close the other reader first (ONE READER ONLY)." >&2
+        exit 1
     fi
     printf '%s' "$p"
+}
+
+# --- HTTP helpers (stdlib urllib only: no curl/jq dependency) ----------
+# device_health <ip> -> prints "PORT\tVERSION\tUPTIME\tRESET_REASON\n" and
+# exit 0 when a REAL device answered. A body is only accepted if it parses
+# as JSON and carries `uptime_ms` (app_core_health_json / rescue r_health).
+# This is what keeps a wrong-200 from counting as "online": on this Mac Kiri
+# serves its container UI at http://127.0.0.1/health, and the firmware's own
+# JSON is the only thing with uptime_ms.
+device_health() {
+    python3 - "$1" <<'PY'
+import json, sys, urllib.request, urllib.error
+ip = sys.argv[1]
+opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+def fetch(path, port=""):
+    url = "http://%s%s%s" % (ip, port, path)
+    try:
+        with opener.open(url, timeout=3) as r:
+            return r.status, r.read()
+    except urllib.error.HTTPError as e:
+        return e.code, e.read()
+    except Exception:
+        return None, b""
+
+for port, label in (("", "80"), (":8081", "8081")):
+    code, body = fetch("/health", port)
+    if code != 200:
+        continue
+    try:
+        d = json.loads(body.decode("utf-8", "replace"))
+    except Exception:
+        continue
+    if not isinstance(d, dict) or "uptime_ms" not in d:
+        continue          # not our firmware: another service answered
+    print("%s\t%s\t%s\t%s" % (label, d.get("version", "-"),
+                              d.get("uptime_ms"), d.get("reset_reason", "-")))
+    sys.exit(0)
+sys.exit(1)
+PY
+}
+
+# sd_state <ip> -> prints 'yes'/'no'/'unknown(...)'. SD state comes from
+# GET /crash on the dashboard server: 200 = content (mounted),
+# 404 = 'no crash recorded' (mounted), 503 = 'no SD card mounted'.
+sd_state() {
+    python3 - "$1" <<'PY'
+import sys, urllib.request, urllib.error
+ip = sys.argv[1]
+opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+for port in ("", ":8081"):
+    try:
+        with opener.open("http://%s%s/crash" % (ip, port), timeout=3) as r:
+            code, body = r.status, r.read()
+    except urllib.error.HTTPError as e:
+        code, body = e.code, e.read()
+    except Exception:
+        continue
+    text = body.decode("utf-8", "replace")
+    if "no SD card mounted" in text or code == 503:
+        print("no")
+    elif code in (200, 404):
+        print("yes")
+    else:
+        print("unknown(http %d)" % code)
+    sys.exit(0)
+print("unknown(no response)")
+PY
 }
 
 # --- Commands -----------------------------------------------------------
@@ -116,6 +222,165 @@ cmd_ports() {
         echo "  $p"
     done
     [ "$any" -eq 1 ] || echo "  (none — is the device powered and plugged in?)"
+}
+
+# preflight: read-only health report. --strict exits nonzero when any
+# critical item (USB presence, HTTP online, SD mounted) is missing.
+cmd_preflight() {
+    local strict=0 ip="${DEVICE_IP:-192.168.1.11}"
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --strict) strict=1; shift ;;
+            --ip) ip="$2"; shift 2 ;;
+            *) echo "error: unknown preflight arg '$1' (expected --strict)" >&2; exit 1 ;;
+        esac
+    done
+
+    echo "=== device.sh preflight ($(date '+%F %T')) ==="
+    echo "device IP: $ip"
+
+    local miss=0
+    local anyport=0
+
+    # 1. Candidate serial ports + lsof holders.
+    echo ""
+    echo "--- serial ports ---"
+    local p holder
+    for p in /dev/cu.usbmodem* /dev/cu.usbserial* /dev/ttyUSB*; do
+        [ -e "$p" ] || continue
+        anyport=1
+        holder=""
+        if command -v lsof >/dev/null 2>&1; then
+            holder="$(lsof -nP "$p" 2>/dev/null | tail -n +2 | awk '{print $1, $2}' | sort -u | tr '\n' ' ')"
+        fi
+        if [ -n "$holder" ]; then
+            echo "  $p  OPEN BY: $holder"
+        else
+            echo "  $p  (free)"
+        fi
+    done
+    if [ "$anyport" -eq 0 ]; then
+        echo "  (none — device not on USB)"
+        miss=1
+    fi
+
+    # 2. ioreg USB presence (ESP32-S3 USB-Serial-JTAG).
+    echo ""
+    echo "--- ioreg IOUSB ---"
+    local ioreg_out ioreg_children=0 ioreg_found=0
+    ioreg_out="$(ioreg -p IOUSB 2>/dev/null || true)"
+    # Count device nodes *below* the root XHCI controllers (4+ spaces);
+    # the controllers themselves sit at 2 spaces and are not USB devices.
+    ioreg_children="$(printf '%s\n' "$ioreg_out" | grep -cE '^    +-o' || true)"
+    if printf '%s\n' "$ioreg_out" | grep -qi 'USB JTAG\|serial debug\|0x303a\|Espressif'; then
+        ioreg_found=1
+        echo "  USB-Serial-JTAG / Espressif (vendor 0x303a) device present"
+    else
+        echo "  no USB-Serial-JTAG / Espressif device in IOUSB tree"
+    fi
+    echo "  device nodes under XHCI controllers: $ioreg_children"
+    if [ "$ioreg_children" -eq 0 ]; then
+        echo "  WARNING: zero USB children (device lost from the bus)"
+        miss=1
+    elif [ "$ioreg_found" -eq 0 ]; then
+        echo "  WARNING: USB children exist but no Espressif/USB-JTAG match"
+        miss=1
+    fi
+
+    # 3. Kiri USB passthrough.
+    echo ""
+    echo "--- kiri usb list ---"
+    local kiri_bin=""
+    kiri_bin="$(resolve_kiri || true)"
+    if [ -z "$kiri_bin" ]; then
+        echo "  (kiri CLI not found; skipped — PATH, ~/.kiri/bin/kiri, /Applications/Kiri.app)"
+    else
+        echo "  kiri: $kiri_bin"
+        if kiri_out="$("$kiri_bin" usb list 2>&1)"; then
+            printf '%s\n' "$kiri_out" | sed 's/^/  /'
+            if printf '%s\n' "$kiri_out" | grep -qi 'no usb\|empty\|no devices'; then
+                echo "  WARNING: Kiri sees no USB devices"
+                miss=1
+            fi
+        else
+            echo "  kiri usb list failed (exit $?):"
+            printf '%s\n' "$kiri_out" | sed 's/^/  /'
+        fi
+    fi
+
+    # 4. Device HTTP online (main :80, rescue :8081). device_health only
+    #    accepts a body that parses as JSON with an `uptime_ms` field, so
+    #    Kiri's HTML on :80 or any wrong-200 cannot count as "online".
+    echo ""
+    echo "--- HTTP health ---"
+    local health_line port_label health_version health_uptime health_reset
+    if health_line="$(device_health "$ip")"; then
+        IFS=$'\t' read -r port_label health_version health_uptime health_reset <<<"$health_line"
+        echo "  device answered on :${port_label}/health"
+        echo "  version=${health_version} uptime_ms=${health_uptime} reset_reason=${health_reset}"
+    else
+        echo "  no device /health answer on :80 or :8081"
+        echo "  WARNING: device not answering HTTP"
+        miss=1
+    fi
+
+    # 5. SD card mount state (via GET /crash).
+    echo ""
+    echo "--- SD card ---"
+    local sd=""
+    sd="$(sd_state "$ip" 2>/dev/null || true)"
+    case "$sd" in
+        yes)
+            echo "  SD mounted (GET /crash 200/404)"
+            ;;
+        no)
+            echo "  SD NOT mounted (GET /crash -> 'no SD card mounted')"
+            echo "  WARNING: settings default, token empty, PUT /settings fails, /restart 401"
+            miss=1
+            ;;
+        *)
+            echo "  SD state: $sd"
+            ;;
+    esac
+
+
+    echo ""
+    if [ "$miss" -ne 0 ]; then
+        echo "!!! NEXT MANUAL ACTION (any of the following may be the cause):"
+        echo "    1. Check the USB cable/port. If ioreg shows 0 children or"
+        echo "       kiri usb list is empty, POWER-CYCLE the device"
+        echo "       (unplug USB, wait 5 s, replug — try another cable/port)."
+        echo "    2. Re-run this preflight. Do NOT open the port with"
+        echo "       pyserial/cat/docker directly (DTR/RTS would USB-reset it)."
+        echo "    3. If HTTP is unreachable but USB is present, the app may"
+        echo "       be in download mode: re-run ./tools/device.sh flash."
+    fi
+    if [ "$strict" -eq 1 ]; then
+        [ "$miss" -eq 0 ] || exit 1
+    fi
+    exit 0
+}
+
+# guard: explicit single-reader / no-DTR-RTS enforcement point.
+cmd_guard() {
+    local p="${1:-}"
+    if [ -z "$p" ]; then
+        p="$(detect_port)" || {
+            echo "error: no serial port found." >&2
+            exit 1
+        }
+    fi
+    if [ ! -e "$p" ]; then
+        echo "error: port '$p' does not exist." >&2
+        exit 1
+    fi
+    if guard_check "$p"; then
+        echo "guard: port '$p' is free to use (one reader; no DTR/RTS assert)."
+        exit 0
+    else
+        echo "guard: port '$p' is BUSY or locked (ONE READER ONLY)." >&2
+        exit 3
+    fi
 }
 
 cmd_flash() {
@@ -178,33 +443,55 @@ PY
         echo "       check the USB cable/port and re-run ./tools/device.sh flash." >&2
         exit 1
     fi
+
+    # --- Version check: /health.version must match the current git HEAD. --
+    # ESP-IDF embeds PROJECT_VER = `git describe --tags --always --dirty`
+    # (no PROJECT_VER override in this repo), so the app version is the
+    # short SHA with a `-dirty` suffix when the tree has uncommitted changes.
+    # The requirement is /health.version == git rev-parse --short HEAD; accept
+    # both the bare SHA and the describe string so a clean or dirty tree
+    # both verify correctly.
+    local expected expected_desc
+    expected="$(git rev-parse --short HEAD)"
+    expected_desc="$(git describe --tags --always --dirty 2>/dev/null || echo "$expected")"
     echo "Flash written. Waiting for the app to answer /health ..."
     local ip="${DEVICE_IP:-192.168.1.11}"
-    if ! python3 - "$ip" <<'PY'
+    local rc=0
+    python3 - "$ip" "$expected" "$expected_desc" <<'PY' || rc=$?
 import json, sys, time, urllib.request
-ip = sys.argv[1]
+ip, expected, expected_desc = sys.argv[1], sys.argv[2], sys.argv[3]
 opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 deadline = time.time() + 25
 last = "no response"
+version = None
 while time.time() < deadline:
     try:
         with opener.open(f"http://{ip}/health", timeout=2) as r:
             if r.status == 200:
                 d = json.loads(r.read().decode())
-                print(f"app online: uptime_ms={d.get('uptime_ms')} version={d.get('version')}")
-                sys.exit(0)
+                version = d.get("version")
+                print(f"app online: uptime_ms={d.get('uptime_ms')} version={version}")
+                if version in (expected, expected_desc):
+                    sys.exit(0)
+                print(f"error: /health.version={version} not in "
+                      f"[{expected}, {expected_desc}] (git HEAD)",
+                      file=sys.stderr)
+                sys.exit(3)
     except Exception as e:  # noqa: BLE001
         last = str(e)
     time.sleep(1)
 print(f"warning: no /health from http://{ip}/health within 25s ({last})", file=sys.stderr)
 sys.exit(1)
 PY
-    then
-        echo "error: flash written but app did not come online." >&2
+    if [ "$rc" -ne 0 ]; then
+        echo "error: flash written but the app did not confirm." >&2
         echo "       run './tools/device.sh log 15 boot' to see why; if stuck in" >&2
         echo "       download mode, re-run './tools/device.sh flash' (never toggle DTR/RTS by hand)." >&2
+        [ "$rc" -eq 3 ] && echo "       The flashed version does not match the current git HEAD ($expected)." >&2
         exit 1
     fi
+
+    echo "OK: /health.version matches git HEAD ($expected)"
     echo "Next: ./tools/device.sh log 18 boot   (do NOT cat the port yourself)"
 }
 
@@ -246,11 +533,13 @@ cmd_monitor() {
 }
 
 case "${1:-help}" in
+    preflight) shift; cmd_preflight "$@" ;;
     ports)   shift; cmd_ports "$@" ;;
+    guard)   shift; cmd_guard "$@" ;;
     flash)   shift; cmd_flash "$@" ;;
     log)     shift; cmd_log "$@" ;;
     monitor) shift; cmd_monitor "$@" ;;
     *)
-        sed -n '2,30p' "$0" | sed 's/^# \{0,1\}//'
+        sed -n '2,53p' "$0" | sed 's/^# \{0,1\}//'
         ;;
 esac

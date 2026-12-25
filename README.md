@@ -69,8 +69,13 @@ npm run build           # dist/index.html + dist/index.html.gz（把更新后的
 
 ## 烧录与测试
 
-- 烧录/抓日志：见 [`docs/P0-FLASH-AND-TEST.md`](./docs/P0-FLASH-AND-TEST.md) 与 [`tools/device.sh`](./tools/device.sh)（macOS USB-Serial-JTAG，`./tools/device.sh flash` / `log`）。
-  - 设备经 Kiri 等 Docker 虚拟机 USB 直通时，可在容器内用 `esptool.py --chip esp32s3 -p /dev/ttyACM0` 写入 `bootloader`、`partition-table`、`ota_data_initial`、`stackchan_c.bin` 与 `srmodels.bin`（地址见 `partitions.csv` 与 `docs/P0-FLASH-AND-TEST.md`）。
+- 烧录/抓日志：**唯一入口**见 [`docs/DEVICE-OPS.md`](./docs/DEVICE-OPS.md) 与
+  [`tools/device.sh`](./tools/device.sh)（macOS USB-Serial-JTAG，
+  `./tools/device.sh preflight` → `flash` → `log`）。**禁止**临时 docker/pyserial/
+  `cat` 直接开串口——pyserial 默认 `dtr=True/rts=True` 会 USB 复位 ESP32-S3
+  USB-Serial-JTAG（2026-12-25 失联事故根因）。
+  - Kiri Docker VM 的 USB 透传对 `esptool` 不可靠；烧录只走 `./tools/device.sh flash`
+    （`espflash` + `build/merged.bin` 单次连接写 4 分区），不要再容器内 `esptool.py`。
 - 主机端测试（无需设备）：
 
 ```bash

@@ -17,8 +17,9 @@
 
 ## 0. 调试通道硬规则（先读，避免再卡在抓日志上）
 
-以前抓日志反复失败，根因是**临时拼命令 + 多个 reader 抢串口 + 端口名每次手敲 + 复位参数用错**。
-现在统一走 `tools/device.sh`，四条硬规则不再讨论：
+以前抓日志反复失败，根因是**临时拼命令 + 多个 reader 抢串口 + 端口名每次手敲 +
+复位参数用错**。现在统一走 `tools/device.sh`，**唯一入口**见
+`docs/DEVICE-OPS.md`，硬规则不再讨论：
 
 1. **单一 reader**：`espflash` 附着串口时，绝不能再开 `cat`/python/screen 去读同一个口。
    第二次 open 会拉 DTR，把芯片拽进下载模式，日志立刻断。
@@ -31,11 +32,20 @@
    USB-Serial-JTAG 偶发拒绝连接，且 `--after hard-reset` 偶发不生效会把芯片留在
    flasher stub（现象：设备离线、没有 app、读串口也无输出，看起来像“少了程序”）。
    脚本现已内置：连接失败自动重试 3 次 → 写完后轮询 `/health` 最多 25 s 确认 app
-   真正上线；失败时给出明确提示。出现异常只需重新执行 `./tools/device.sh flash`，
+   真正上线，并核对 `/health.version` == 当前 git HEAD（不一致即报错退出）；
+   失败时给出明确提示。出现异常只需重新执行 `./tools/device.sh flash`，
    不要手工 `espflash write-bin`、不要自己 toggle 控制线（只会让状态更乱）。
+6. **严禁任何临时串口访问**：容器内 `esptool.py -p /dev/ttyACM0`、
+   `cat /dev/cu.*`、`python -c "serial.Serial(...)"` 一律禁止。
+   pyserial 默认 `dtr=True/rts=True` 会 USB 复位 ESP32-S3 USB-Serial-JTAG
+   （2026-12-25 失联事故根因：`reset_reason=UsbReset`、ioreg 0 子设备、
+   `kiri usb list` 空）。仓库内唯一允许的 pyserial 打开路径是
+   `tools/serial_guard.py`（强制 `dtr=False rts=False dsrdtr=False xonxoff=False`，
+   发现端口被占用直接退出）。
 
 网站已打包进 app（`web_asset.c`，120428 字节 HTML），不需要单独烧录。
-`device.sh` 自动探测端口、拒绝被占用的端口、把日志落到带时间戳的文件。
+`device.sh` 自动探测端口、拒绝被占用的端口、把日志落到带时间戳的文件；
+动手前先跑 `./tools/device.sh preflight`。
 
 ## 1. 上电并确认串口
 
