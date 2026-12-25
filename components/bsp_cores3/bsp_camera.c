@@ -14,6 +14,8 @@
 #include <sys/time.h>
 #include <unistd.h>
 #include <esp_timer.h>
+#include <freertos/FreeRTOS.h>
+#include <freertos/portmacro.h>
 #include "hw_trace.h"
 
 /*
@@ -30,6 +32,17 @@
  */
 
 #define TAG "bsp/camera"
+
+/* GC0308 AEC / exposure lift. The factory GC0308 register table sets the
+ * AEC gain low (~0x48), which on this sensor gives a dark/grey preview.
+ * After STREAMON, set page 0 then the AEC gain register to a tunable value
+ * so the preview brightness is normal. Failures are WARN-only: they must
+ * never break the DVP stream, and no other sensor register is touched. */
+#define GC0308_SCCB_ADDR        0x21
+#define GC0308_REG_PAGE         0xfe
+#define GC0308_PAGE_0           0x00
+#define GC0308_REG_AEC_GAIN     0xd3
+#define GC0308_AEC_GAIN_DEFAULT 0xC0
 
 /* 3 in-flight buffers: the camera task holds a fetched frame across the
  * blit + tracker + cascade work (~ms); a third free buffer lets the DVP
@@ -49,6 +62,45 @@ static uint32_t s_pixfmt;
 bool bsp_camera_ready(void)
 {
     return s_fd >= 0;
+}
+
+/* Raise the GC0308 AEC gain after a successful STREAMON so the preview is
+ * not dark/grey. Writes are additive (page 0 then the gain register) and
+ * each step is traced; a failure only logs and returns — it never changes
+ * the streaming state. */
+static void gc0308_aec_brighten(void)
+{
+    esp_err_t err = ESP_FAIL;
+    i2c_master_dev_handle_t dev = NULL;
+    i2c_device_config_t cfg = {
+        .dev_addr_length = I2C_ADDR_BIT_LEN_7,
+        .device_address = GC0308_SCCB_ADDR,
+        .scl_speed_hz = 100000,
+    };
+    err = i2c_master_bus_add_device(bsp_i2c_bus(), &cfg, &dev);
+    if (err != ESP_OK) {
+        HW_LOGW("camera", "GC0308 AEC: add device 0x%02x failed: %s",
+                GC0308_SCCB_ADDR, esp_err_to_name(err));
+        return;
+    }
+    uint8_t w0[2] = {GC0308_REG_PAGE, GC0308_PAGE_0};
+    uint8_t w1[2] = {GC0308_REG_AEC_GAIN, GC0308_AEC_GAIN_DEFAULT};
+    err = i2c_master_transmit(dev, w0, sizeof(w0), pdMS_TO_TICKS(100));
+    if (err == ESP_OK) {
+        HW_LOGI("camera", "GC0308 AEC: page 0 (0xfe=0x00)");
+        err = i2c_master_transmit(dev, w1, sizeof(w1), pdMS_TO_TICKS(100));
+        if (err == ESP_OK) {
+            HW_LOGI("camera", "GC0308 AEC: gain 0x%02x=%02x",
+                    GC0308_REG_AEC_GAIN, GC0308_AEC_GAIN_DEFAULT);
+        } else {
+            HW_LOGW("camera", "GC0308 AEC: gain write 0x%02x failed: %s",
+                    GC0308_REG_AEC_GAIN, esp_err_to_name(err));
+        }
+    } else {
+        HW_LOGW("camera", "GC0308 AEC: page write 0x%02x failed: %s",
+                GC0308_REG_PAGE, esp_err_to_name(err));
+    }
+    i2c_master_bus_rm_device(dev);
 }
 
 static void cleanup_partial(int fd)
@@ -226,6 +278,9 @@ esp_err_t bsp_camera_init(void)
     ESP_LOGI(TAG, "GC0308 DVP streaming %ux%u pixfmt=0x%08x (%u buffers)",
              (unsigned)s_width, (unsigned)s_height, (unsigned)s_pixfmt,
              (unsigned)req.count);
+    /* Lift the AEC gain for a normal-brightness preview. WARN-only: a
+     * failed SCCB write never breaks the stream (no other config touched). */
+    gc0308_aec_brighten();
     return ESP_OK;
 }
 

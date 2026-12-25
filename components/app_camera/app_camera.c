@@ -81,6 +81,12 @@ static struct {
 } s_perf;
 static int64_t s_prev_frame_us;
 
+/* Luma stats cadence: log the first frame and then every N frames, to
+ * separate a dark/grey sensor-AEC defect (tight, low luma) from a blit
+ * luma bug (normal spread). One [hw]camera stats line per N frames. */
+#define CAM_STATS_EVERY 32u
+static uint32_t s_stats_frame;
+
 /* Drag-dead hardening: when the GC0308 DVP stream is persistently broken
  * (truncated frames -> every DQBUF times out) or no consumer wants frames,
  * stop the DVP stream so its 20 FPS `RX:` error events + 1 s DQBUF blocks +
@@ -245,6 +251,19 @@ static void camera_task(void *arg)
             continue;
         }
         s_consec_fails = 0;
+        /* Luma stats: first frame + every CAM_STATS_EVERY frames. Splits a
+         * sensor-AEC dark/grey preview (low, tight luma) from a blit bug. */
+        if (++s_stats_frame == 1 || (s_stats_frame % CAM_STATS_EVERY) == 0) {
+            camera_frame_stats_t st;
+            camera_frame_stats(data, (len >= CAMERA_FRAME_BYTES) ? CAMERA_FRAME_PIXELS : 0, &st);
+            if (st.valid) {
+                HW_LOGI("camera", "stats f=%u lum avg=%lu min=%lu max=%lu (of %u px)",
+                        (unsigned)s_stats_frame,
+                        (unsigned long)(st.lum_sum / (st.pixels ? st.pixels : 1u)),
+                        (unsigned long)st.lum_min, (unsigned long)st.lum_max,
+                        (unsigned)st.pixels);
+            }
+        }
         if (s_capture_pending) {
             s_capture_pending = false;
             if (len >= CAMERA_FRAME_BYTES) {
