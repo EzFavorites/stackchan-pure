@@ -462,10 +462,25 @@ esp_err_t app_audio_init(void)
     if (s_play_task != NULL) {
         return ESP_OK;
     }
+    /* Create the mutexes one at a time and roll back on any failure: a
+     * caller must be able to call app_audio_stop()/play_* safely even when
+     * init failed (s_lock stays NULL, never a half-built set). */
     s_lock = xSemaphoreCreateMutex();
+    if (s_lock == NULL) {
+        return ESP_ERR_NO_MEM;
+    }
     s_capture_lock = xSemaphoreCreateMutex();
+    if (s_capture_lock == NULL) {
+        vSemaphoreDelete(s_lock);
+        s_lock = NULL;
+        return ESP_ERR_NO_MEM;
+    }
     s_frame_lock = xSemaphoreCreateMutex();
-    if (s_lock == NULL || s_capture_lock == NULL || s_frame_lock == NULL) {
+    if (s_frame_lock == NULL) {
+        vSemaphoreDelete(s_capture_lock);
+        s_capture_lock = NULL;
+        vSemaphoreDelete(s_lock);
+        s_lock = NULL;
         return ESP_ERR_NO_MEM;
     }
     audio_queue_init(&s_queue);
@@ -474,6 +489,11 @@ esp_err_t app_audio_init(void)
     s_stop_gen = 0;
     BaseType_t rc = xTaskCreate(playback_task, "audio_play", 4096, NULL, 6, &s_play_task);
     if (rc != pdPASS) {
+        s_play_task = NULL;
+        vSemaphoreDelete(s_frame_lock);
+        s_frame_lock = NULL;
+        vSemaphoreDelete(s_capture_lock);
+        s_capture_lock = NULL;
         vSemaphoreDelete(s_lock);
         s_lock = NULL;
         return ESP_FAIL;
@@ -572,6 +592,13 @@ esp_err_t app_audio_set_muted(bool muted)
 
 esp_err_t app_audio_stop(void)
 {
+    /* Guard the half-initialised case: s_lock is NULL while
+     * app_audio_init() never finished (a NULL mutex must never be taken),
+     * and nothing can be playing before the playback task exists. */
+    if (s_lock == NULL) {
+        ESP_LOGW(TAG, "stop requested before audio init; ignoring");
+        return ESP_ERR_INVALID_STATE;
+    }
     /* Bump the stop epoch so the in-flight slot sees it at its next chunk
      * boundary and fades out; drop everything still queued. Never touch
      * the I2S channel itself. */
@@ -694,7 +721,11 @@ bool app_audio_tx_gate_active(void)
 
 esp_err_t app_audio_add_frame_listener(app_audio_frame_cb_t cb, void *ctx)
 {
-    if (cb == NULL || s_frame_lock == NULL) return ESP_ERR_INVALID_ARG;
+    if (cb == NULL) return ESP_ERR_INVALID_ARG;
+    /* Distinguish "audio not initialised" (INVALID_STATE) from a bad arg so
+     * callers can skip cleanly when the audio RX path is absent (e.g. a
+     * failed app_audio_init leaves s_frame_lock NULL). */
+    if (s_frame_lock == NULL) return ESP_ERR_INVALID_STATE;
     esp_err_t err = ESP_ERR_NO_MEM;
     xSemaphoreTake(s_frame_lock, portMAX_DELAY);
     for (int i = 0; i < AUDIO_FRAME_LISTENERS_MAX; ++i) {
