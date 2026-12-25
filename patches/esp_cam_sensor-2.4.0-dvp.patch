@@ -1,0 +1,43 @@
+--- a/src/driver_dvp/esp_cam_ctlr_dvp_cam.c
++++ b/src/driver_dvp/esp_cam_ctlr_dvp_cam.c
+@@ -370,7 +370,11 @@
+         n++;
+     }
+ 
+-    dma_desc[n - 1].dw0.suc_eof = 1;
++    /* No suc_eof on the half-end descriptor: GDMA must keep running across
++     * the two-half circular ring so a full frame (which may span many
++     * halves) accumulates. The per-half interrupt is driven by
++     * cam_rec_data_bytelen (cam_hal_start_streaming_ext), not by descriptor
++     * EOF; SYNC_END (VSYNC) ends the frame and validates the size. */
+     dma_desc[n - 1].next = next;
+ }
+ 
+@@ -421,6 +425,14 @@
+     dvp_cam_event_t event;
+     BaseType_t need_switch = pdFALSE;
+     dvp_cam_ctlr_t *dvp = (dvp_cam_ctlr_t *)arg;
++    /* The queue may not exist yet: gpio_isr_handler_add() is called before
++     * xQueueCreate() in esp_cam_new_dvp_ctlr_ext(), and a VSYNC edge on a
++     * live sensor between those two points hits a NULL queue and asserts
++     * (queue.c: xQueueGenericSendFromISR). Drop such edges; the task only
++     * starts consuming once the controller is fully initialised. */
++    if (dvp->event_queue == NULL) {
++        return;
++    }
+ 
+     /* Start capturing stream when receiving V-SYNC start  */
+ 
+@@ -457,6 +469,12 @@
+     dvp_cam_event_t event;
+     BaseType_t need_switch = pdFALSE;
+     dvp_cam_ctlr_t *dvp = (dvp_cam_ctlr_t *)user_data;
++    /* Queue can only be NULL during controller construction (VSYNC guard);
++     * the DMA callbacks are registered after the queue is created, but a
++     * stale in_suc_eof from a prior stream could still fire first. */
++    if (dvp->event_queue == NULL) {
++        return false;
++    }
+ 
+     event.type = DVP_CAM_EVENT_RECV_DATA;
+     ret = xQueueSendFromISR(dvp->event_queue, &event, &need_switch);
