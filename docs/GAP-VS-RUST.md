@@ -796,6 +796,32 @@ provisioning commit（2026-12-24，主机端构建验证完成，待设备验证
   在静态表情下远小于 30、`hwlog` 中 `display` 行可见。
 
 
+### 6.2z 运动平滑（S-curve + 启动锚定 + idle 漂移）与相机 AEC 亮度（2026-12-25，构建 + 主机测试验证完成）
+
+- **运动 S-curve**：旧 `axis_step`（梯形，速度阶跃）换成
+  `components/app_head/head_planner.{c,h}` 的 jerk-limited S-curve
+  （主动 `v=80°/s a=300°/s² j=1500°/s³`，idle `20/120/500`），
+  `head_axis_step`/`head_axis_settled`（含 acc→0 判停）。纯 C、无 ESP-IDF，
+  主机端可测（`test_head_planner.c`）。
+- **启动锚定 + grace**：`bsp_servo_init` 不再使能扭矩；首个 tick
+  `bsp_servo_anchor_at_boot()`（先读编码器→写回为 goal（无运动）→再上
+  扭矩），避免上电抽搐/呲呲。锚定后 4 s grace（`HEAD_GRACE_MS`）内 idle
+  不动，随后才漂移。
+- **定时写 + 死区**：写路径改 `bsp_servo_set_pose_timed`（~25 Hz，
+  `move_time = 2×发送周期`，`speed=0`），0.1° 死区，settled 后停止写。
+- **idle 漂移**：绝对随机跳 → `head_idle_target`/`head_idle_interval`
+  相对 ping-pong（pan ±4°、tilt 0–4°，8–15 s 间隔），方向翻转，非绝对跳。
+- **相机 AEC 亮度**：`bsp_camera.c` STREAMON 后经 SCCB 写
+  `0xfe=0x00`→`0xd3=0xC0`（可调，默认 0xC0，厂 0x48 偏暗/灰），失败仅
+  WARN 不破坏流。`camera_frame_stats`（BT.601 luma min/max/sum）+ 每 32 帧
+  `[hw]camera stats f=… lum avg/min/max`（区分传感器暗 vs blit 故障）。
+- **构建**：`./build.sh build` 通过（`0x24ad40`，app 分区余 54%），0 新增
+  警告；主机测试全绿（含 `head_planner`、`camera_frame` 新增 stats 测试）。
+- **待设备**：烧录后核对无上电抽搐、S-curve 平滑（限值内）、~25 Hz 定时
+  写、idle 微漂移、`[hw]camera stats` 亮度正常、`[hw]head pose` 行、舵机
+  静音；相机 AEC 后预览亮度正常、无 `RX`/DQBUF 卡死。
+
+
 ### 6.3 仍待实现
 
 - **P3d 视觉**：剩余为桌面 permission/render 的设备端观察（6.2r 待设备）
