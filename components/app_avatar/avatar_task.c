@@ -368,10 +368,13 @@ void avatar_task(void *arg)
         /* Camera preview owns the LCD while camera_mode is on (app_camera
          * blits frames); the avatar modifiers keep ticking in the background. */
         bool camera_view = s.camera_mode;
+        /* Camera just exited: repaint the face on this render cycle (the
+         * LCD holds preview pixels, so the dirty-band diff is stale). */
+        bool camera_exited = !camera_view && last_camera_view;
         /* Runtime display/LED switches (app_core_apply_settings writes them
          * under this same lock; the flags below are consumed here). */
         bool lcd_on = s.lcd_enabled;
-        bool lcd_force = s.lcd_force_redraw;
+        bool lcd_force = s.lcd_force_redraw || camera_exited;
         if (lcd_force) s.lcd_force_redraw = false;
         bool led_on = s.led_enabled;
         bool led_refresh = s.led_force_refresh;

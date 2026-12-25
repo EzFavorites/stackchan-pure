@@ -32,12 +32,17 @@ static const char *TAG = "bsp/py32";
 #define LED_COUNT_MASK       0x3F
 #define LED_REFRESH_BIT      (1 << 6)
 #define SERVO_POWER_ATTEMPTS 4
+#define SERVO_POWER_RETRY_MS 10u
 /* Rail settle after a power change: the servo rail has a bulk capacitor
  * and needs a moment before torque/pose frames are safe. */
 #define SERVO_POWER_SETTLE_MS 200u
 static i2c_master_dev_handle_t s_dev;
 static SemaphoreHandle_t s_lock;
 static bsp_servo_power_status_t s_power;
+/* True while a power change's settle (outside s_lock) is in flight; a
+ * concurrent set_servo_power sees it and waits instead of re-writing the
+ * rail. Guards the single long delay per transition. */
+static bool s_power_settling;
 /* 5 Hz rate limiter for the set_leds trace (LED ring updates each frame). */
 static uint32_t s_last_led_log_ms;
 
@@ -113,30 +118,51 @@ esp_err_t bsp_py32_set_servo_power(bool enable)
                 enable ? "on" : "off");
         return ESP_ERR_INVALID_STATE;
     }
-    xSemaphoreTake(s_lock, portMAX_DELAY);
+
+    /* A power transition settles outside s_lock (200 ms). If another
+     * transition is already settling, wait for it WITHOUT holding s_lock
+     * so the I2C1 bus (touch/RTC/LED fan-out) is never blocked for the
+     * settle duration. Bounded: a stuck settle clears itself on the
+     * FreeRTOS delay in the owner. */
+    if (s_power_settling) {
+        for (uint32_t waited = 0; s_power_settling && waited < 3000u;
+             waited += SERVO_POWER_RETRY_MS) {
+            vTaskDelay(pdMS_TO_TICKS(SERVO_POWER_RETRY_MS));
+        }
+    }
+
+    /* Retry the write: the PY32 rail is shared with the LED fan-out and a
+     * transient I2C error must not leave the servos in an unknown state.
+     * s_lock is taken per transaction only, so the 10 ms backoff (and any
+     * competing I2C1 user) never waits behind a long hold. */
     esp_err_t err = ESP_OK;
-    /* Retry the write: the PY32 rail is shared with the LED fan-out and
-     * a transient I2C error must not leave the servos in an unknown state. */
     for (uint8_t attempt = 1; attempt <= SERVO_POWER_ATTEMPTS; ++attempt) {
+        xSemaphoreTake(s_lock, portMAX_DELAY);
         s_power.attempts = attempt;
         err = py32_config_output_pin(BSP_PY32_SERVO_POWER_PIN, enable);
+        xSemaphoreGive(s_lock);
         if (err == ESP_OK) break;
         ESP_LOGW(TAG, "servo power %s attempt %u/%u failed: %s",
                  enable ? "on" : "off", attempt, SERVO_POWER_ATTEMPTS,
                  esp_err_to_name(err));
-        vTaskDelay(pdMS_TO_TICKS(10));
+        vTaskDelay(pdMS_TO_TICKS(SERVO_POWER_RETRY_MS));
     }
     if (err == ESP_OK) {
+        xSemaphoreTake(s_lock, portMAX_DELAY);
         s_power.enabled = enable;
         s_power.settled = false;
-    }
-    xSemaphoreGive(s_lock);
+        s_power_settling = true;
+        xSemaphoreGive(s_lock);
 
-    if (err == ESP_OK) {
-        /* Settle after the rail actually changes (the servo power rail has
-         * a bulk cap; give it a moment before torque/pose frames). */
+        /* Settle AFTER the rail actually changes (the servo power rail has
+         * a bulk cap; give it a moment before torque/pose frames). s_lock
+         * is NOT held here: I2C1 (touch/RTC/LEDs) must keep flowing. The
+         * flag keeps concurrent transitions serialised. */
         vTaskDelay(pdMS_TO_TICKS(SERVO_POWER_SETTLE_MS));
+        xSemaphoreTake(s_lock, portMAX_DELAY);
         s_power.settled = true;
+        s_power_settling = false;
+        xSemaphoreGive(s_lock);
         HW_LOGI("py32", "servo power %s (attempt %u)",
                 enable ? "ON" : "OFF", s_power.attempts);
     } else {

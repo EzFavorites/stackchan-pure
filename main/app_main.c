@@ -56,20 +56,37 @@ static void log_internal_heap(const char *where)
  * WS state) and runtime headroom; below it the component is skipped. */
 #define MEM_RESERVE_KIB 24u
 
+/* BLE is the heavy exception: the esp32 BT controller (libbtdm_app, the
+ * `emi` heap behind "BLE_INIT: Malloc failed" / assert emi.c 164) needs a
+ * large INTERNAL|DMA|8BIT block at init, far more than the generic 24 KiB
+ * reserve. Real unit at 96f117a: `mem[ble]: internal=39 KiB` then
+ * "BLE_INIT: Malloc failed" -> "Guru Meditation: Interrupt wdt timeout on
+ * CPU0" -> 3x recovery. BLE must be gated so the device still boots with
+ * audio/wake_word/HTTP80 running; the threshold sits above the measured
+ * 39 KiB failure with margin. BLE is deliberately NOT moved before
+ * wake_word: WakeNet (esp-sr) needs its own large internal block, so
+ * putting BLE first would starve the wake path on a normal boot. */
+#define MEM_RESERVE_KIB_BLE 56u
+
 /* Return true when the internal-RAM reserve still holds; otherwise log a
  * WARN, record a health event, and skip the optional component. Main task
  * only, called during boot before the component's own allocation. */
-static bool mem_gate(const char *name)
+static bool mem_gate_reserve(const char *name, unsigned reserve_kib)
 {
     size_t free_internal = heap_caps_get_free_size(MALLOC_CAP_INTERNAL);
-    if (free_internal >= (size_t)MEM_RESERVE_KIB * 1024u) return true;
+    if (free_internal >= (size_t)reserve_kib * 1024u) return true;
     char msg[96];
     snprintf(msg, sizeof(msg),
              "mem: skipped %s (%u KiB internal < %u KiB reserve)",
-             name, (unsigned)(free_internal / 1024u), (unsigned)MEM_RESERVE_KIB);
+             name, (unsigned)(free_internal / 1024u), reserve_kib);
     ESP_LOGW(TAG, "%s", msg);
     app_health_record(APP_EVENT_WARN, msg);
     return false;
+}
+
+static bool mem_gate(const char *name)
+{
+    return mem_gate_reserve(name, MEM_RESERVE_KIB);
 }
 
 /* Supervisor pre-reset hook: release servo holding torque before a
@@ -223,27 +240,41 @@ void app_main(void)
      * planner anchor ~18° off on this unit (single big correction sweep). */
     {
         app_settings_t *hcfg = (app_settings_t *)malloc(sizeof(app_settings_t));
-        if (hcfg != NULL) {
-            if (app_settings_get(hcfg) == ESP_OK) {
-                bsp_servo_set_trims(hcfg->pan_trim_deg, hcfg->tilt_trim_deg);
-                /* Master servo switch must be known before app_head_init():
-                 * when off, init skips bsp_servo_init() entirely (no UART
-                 * driver, no torque/pose frames on the wire). */
-                app_head_set_enabled(hcfg->servo_enabled);
-                /* Decide the servo power rail from the persisted switch,
-                 * AFTER settings but BEFORE app_head_init(). When disabled
-                 * the rail stays/ is cut so the servos cannot hold or hum;
-                 * when enabled it is raised and settles before the bus is
-                 * initialised. bsp_py32_init() already left it off. */
-                esp_err_t perr = bsp_py32_set_servo_power(hcfg->servo_enabled);
-                if (perr != ESP_OK && !hcfg->servo_enabled) {
-                    /* Best-effort: an off-rail write failure must not stop
-                     * boot, but log it for the device audit. */
-                    ESP_LOGW(TAG, "servo power off failed: %s", esp_err_to_name(perr));
-                }
+        bool cfg_ok = hcfg != NULL && app_settings_get(hcfg) == ESP_OK;
+        if (!cfg_ok) {
+            /* Fail-safe (settings unreadable: SD missing / init failed):
+             * never keep the head's default-on master switch or raise the
+             * servo rail without a confirmed persisted switch. Leave the
+             * servo bus off (BSP default rail LOW, no UART driver) and log
+             * it so the audit trail explains a silent head. The user can
+             * re-enable via the web UI once the control plane is up. */
+            app_head_set_enabled(false);
+            esp_err_t perr = bsp_py32_set_servo_power(false);
+            if (perr != ESP_OK && perr != ESP_ERR_INVALID_STATE) {
+                ESP_LOGW(TAG, "servo power off failed: %s", esp_err_to_name(perr));
             }
-            free(hcfg);
+            ESP_LOGW(TAG, "settings unreadable at boot: servo fail-safe OFF (rail down)");
+            app_health_record(APP_EVENT_WARN,
+                              "boot: settings unreadable — servo fail-safe off");
+        } else {
+            bsp_servo_set_trims(hcfg->pan_trim_deg, hcfg->tilt_trim_deg);
+            /* Master servo switch must be known before app_head_init():
+             * when off, init skips bsp_servo_init() entirely (no UART
+             * driver, no torque/pose frames on the wire). */
+            app_head_set_enabled(hcfg->servo_enabled);
+            /* Decide the servo power rail from the persisted switch,
+             * AFTER settings but BEFORE app_head_init(). When disabled
+             * the rail stays/ is cut so the servos cannot hold or hum;
+             * when enabled it is raised and settles before the bus is
+             * initialised. bsp_py32_init() already left it off. */
+            esp_err_t perr = bsp_py32_set_servo_power(hcfg->servo_enabled);
+            if (perr != ESP_OK && !hcfg->servo_enabled) {
+                /* Best-effort: an off-rail write failure must not stop
+                 * boot, but log it for the device audit. */
+                ESP_LOGW(TAG, "servo power off failed: %s", esp_err_to_name(perr));
+            }
         }
+        if (hcfg != NULL) free(hcfg);
     }
 
     /* P3b: persist the panic snapshot drained from the RTC latch to
@@ -333,7 +364,7 @@ void app_main(void)
     }
     log_internal_heap("ble");
     bool ble_up = false;
-    if (mem_gate("ble")) {
+    if (mem_gate_reserve("ble", MEM_RESERVE_KIB_BLE)) {
         err = app_ble_init();
         if (err != ESP_OK) {
             ESP_LOGW(TAG, "ble init failed: %s", esp_err_to_name(err));

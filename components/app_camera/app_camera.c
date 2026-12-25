@@ -111,6 +111,15 @@ static uint32_t now_ms_cam(void)
     return (uint32_t)(esp_timer_get_time() / 1000);
 }
 
+/* Re-checked inside the display lock: the camera task decided to blit
+ * this frame after reading camera_mode/lcd_enabled, but the avatar may
+ * have exited camera mode (and rendered a face) in the meantime. Withdraw
+ * the stale preview instead of overwriting the display. */
+static bool camera_should_blit(void)
+{
+    return app_avatar_camera_mode() && app_avatar_lcd_enabled();
+}
+
 
 /* Compose the runtime tracker config: defaults plus the operator-tunable
  * overlay from STACKCHAN.RON (lens FOV, EMA smoothing, orientation flips).
@@ -216,10 +225,22 @@ static void camera_task(void *arg)
             /* Push the frame straight from the mmap buffer: its bytes are
              * already wire (big-endian) order, so the panel blit copies
              * them as-is -- no swap, no intermediate buffer.
-             * lcd_enabled=false pauses every panel write (backlight off). */
+             * lcd_enabled=false pauses every panel write (backlight off).
+             * `camera_should_blit` is re-checked inside the display lock
+             * so a frame whose preview mode flipped off in the meantime
+             * (the avatar may have rendered a face) is withdrawn instead
+             * of overwriting the display with a stale preview. */
             t_blit0 = esp_timer_get_time();
-            bsp_display_blit_be(data);
+            esp_err_t berr = bsp_display_blit_be(data, camera_should_blit);
             t_blit1 = esp_timer_get_time();
+            if (berr != ESP_OK) {
+                /* Failed (or withdrawn) preview: force the avatar to
+                 * repaint the face on its next render cycle so the LCD is
+                 * never left holding a partial/stale camera frame. */
+                HW_LOGW("camera", "preview blit skipped/failed: %s",
+                        esp_err_to_name(berr));
+                app_avatar_force_redraw();
+            }
             {
                 int64_t us = t_blit1 - t_blit0;
                 s_perf.blit_sum += us;

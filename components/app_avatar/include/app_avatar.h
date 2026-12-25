@@ -132,6 +132,13 @@ bool app_avatar_is_sleeping(void);
 void app_avatar_set_camera_mode(bool enabled);
 bool app_avatar_camera_mode(void);
 
+/// Camera preview owns the LCD while on; after it exits the avatar must
+/// repaint the face on the next render cycle. `app_avatar_force_redraw`
+/// flags that repaint (clears the dirty-band state so the diff is
+/// meaningless against the camera preview pixels) and is also used when
+/// a camera preview blit fails/withdraws.
+void app_avatar_force_redraw(void);
+
 /// LCD master switch: false pauses every LCD blit (avatar + camera preview)
 /// and turns the backlight off; true restores the backlight to
 /// behavior.lcd_backlight and forces the next avatar frame to redraw.

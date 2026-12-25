@@ -114,4 +114,11 @@ echo "== led/settings (new behavior controls) =="
     -lm -o "$OUT_DIR/test_led_settings"
 "$OUT_DIR/test_led_settings"
 
+echo "== head rail recovery predicate =="
+"$CC" -std=c11 -O2 -Wall -Wextra \
+    -I"$FIRMWARE_DIR/components/app_head/include" \
+    "$TESTS_DIR/test_head_rail.c" \
+    -o "$OUT_DIR/test_head_rail"
+"$OUT_DIR/test_head_rail"
+
 echo "all host tests passed"
