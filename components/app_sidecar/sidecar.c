@@ -254,15 +254,23 @@ static sidecar_result_t post_pcm(const sidecar_endpoint_t *ep,
 
     sidecar_result_t result = SIDECAR_ERR_READ;
     int body_len = (int)(count * sizeof(int16_t));
-    int64_t t0_ms = sc_now_ms();
+
     if (esp_http_client_open(client, body_len) != ESP_OK) {
         result = SIDECAR_ERR_CONNECT;
         goto out;
     }
+    /* Total budget for the whole POST (open+write+headers+read); the
+     * per-call timeout_ms only bounds a single write/read, so a dribbling
+     * peer could otherwise pin the sidecar task. */
+    uint32_t post_deadline = sc_now_ms() + REQUEST_TIMEOUT_MS;
     {
         const char *ptr = (const char *)pcm;
         int remaining = body_len;
         while (remaining > 0) {
+            if ((int32_t)(sc_now_ms() - post_deadline) >= 0) {
+                result = SIDECAR_ERR_TIMEOUT;
+                goto out;
+            }
             int w = esp_http_client_write(client, ptr, remaining);
             if (w <= 0) {
                 result = SIDECAR_ERR_WRITE;
@@ -273,7 +281,7 @@ static sidecar_result_t post_pcm(const sidecar_endpoint_t *ep,
         }
     }
     if (esp_http_client_fetch_headers(client) < 0) {
-        result = ((sc_now_ms() - t0_ms) >= (uint32_t)(REQUEST_TIMEOUT_MS - 500))
+        result = ((int32_t)(sc_now_ms() - post_deadline) >= 0)
                      ? SIDECAR_ERR_TIMEOUT : SIDECAR_ERR_READ;
         goto out;
     }
@@ -288,6 +296,10 @@ static sidecar_result_t post_pcm(const sidecar_endpoint_t *ep,
     {
         int total = 0;
         while (total < (int)resp_cap - 1) {
+            if ((int32_t)(sc_now_ms() - post_deadline) >= 0) {
+                result = SIDECAR_ERR_TIMEOUT;
+                goto out;
+            }
             int n = esp_http_client_read(client, resp + total, (int)resp_cap - 1 - total);
             if (n <= 0) break;
             total += n;
@@ -383,7 +395,16 @@ static void dispatch_audio(const sidecar_endpoint_t *ep, const char *audio_url,
     }
     body = (uint8_t *)sidecar_alloc(AUDIO_BODY_MAX_BYTES);
     if (body == NULL) goto out;
+    /* Total budget for the whole audio transfer (open+headers+read); the
+     * per-call timeout_ms only bounds a single esp_http_client_read, so a
+     * dribbling peer could otherwise pin the sidecar task forever. */
+    uint32_t fetch_deadline = sc_now_ms() + AUDIO_FETCH_TIMEOUT_MS;
     while (body_len < AUDIO_BODY_MAX_BYTES) {
+        if ((int32_t)(sc_now_ms() - fetch_deadline) >= 0) {
+            ESP_LOGW(TAG, "audio fetch timed out after %u ms",
+                     (unsigned)AUDIO_FETCH_TIMEOUT_MS);
+            goto out;
+        }
         int n = esp_http_client_read(client, (char *)body + body_len,
                                      (int)(AUDIO_BODY_MAX_BYTES - body_len));
         if (n <= 0) break;
