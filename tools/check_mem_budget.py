@@ -21,8 +21,12 @@ import subprocess
 import sys
 from pathlib import Path
 
-# Budgets from docs/MEMORY.md.
-STATIC_INTERNAL_BUDGET_KIB = 48
+# Budgets from docs/MEMORY.md §3. The section-header sum (`.dram0.data` +
+# `.dram0.bss` from the link map) is the authoritative static-internal total;
+# the symbol sum is only a reference (nm named lines miss `.rodata` and
+# prebuilt-library statics that the linker folds into the sections).
+STATIC_INTERNAL_BUDGET_KIB = 56
+STATIC_INTERNAL_WARN_KIB = 52
 BIG_SYMBOL_THRESHOLD = 4096
 
 # Statics allowed to stay in internal DRAM while exceeding BIG_SYMBOL_THRESHOLD.
@@ -87,10 +91,12 @@ def parse_symbols(elf_path: Path):
 
 def main(argv):
     elf = Path(argv[0]) if argv else Path("build/stackchan_c.elf")
-    map_path = elf.parent / (elf.name + ".map")
+    # idf.py writes <target>.map next to the elf (build/stackchan_c.map), not
+    # <elf>.map.
+    map_path = elf.parent / (elf.stem + ".map")
     if not map_path.exists():
-        # idf.py writes <target>.map next to the elf; fall back to the stem.
-        map_path = elf.parent / (elf.stem + ".map")
+        # Legacy fallback: some toolchains append the elf name directly.
+        map_path = elf.parent / (elf.name + ".map")
     if not map_path.exists():
         print(f"error: link map not found: {map_path}", file=sys.stderr)
         return 2
@@ -107,8 +113,13 @@ def main(argv):
     ext_start, ext_size = ext
 
     in_window = [x for x in parse_symbols(elf) if win_start <= x[1] < win_end]
-    total = sum(s for s, *_ in in_window)
+    sym_sum = sum(s for s, *_ in in_window)
     big = sorted((x for x in in_window if x[0] >= BIG_SYMBOL_THRESHOLD), reverse=True)
+    # Authoritative static internal total from the section headers: what the
+    # linker actually placed in internal DRAM (includes .rodata and prebuilt
+    # statics that nm's named lines do not capture).
+    section_total = sum(size for _, _, size in dram)
+
 
     print(f"elf:  {elf}")
     print(f"map:  {map_path}")
@@ -116,8 +127,12 @@ def main(argv):
         print(f"{name:<12s} 0x{start:08x} + 0x{size:x} ({size / 1024:.1f} KiB)")
     print(f"{'.ext_ram.bss':<12s} 0x{ext_start:08x} + 0x{ext_size:x} "
           f"({ext_size / 1024:.1f} KiB)")
-    print(f"internal symbol sum: {total} B = {total / 1024:.1f} KiB "
-          f"(budget {STATIC_INTERNAL_BUDGET_KIB} KiB)")
+    print(f"static internal (section headers): {section_total} B = "
+          f"{section_total / 1024:.1f} KiB "
+          f"(budget {STATIC_INTERNAL_BUDGET_KIB} KiB, "
+          f"warn {STATIC_INTERNAL_WARN_KIB} KiB)")
+    print(f"internal symbol sum (reference): {sym_sum} B = "
+          f"{sym_sum / 1024:.1f} KiB")
     print()
 
     if big:
@@ -131,11 +146,14 @@ def main(argv):
         print(f"no internal static >= {BIG_SYMBOL_THRESHOLD} B")
 
     violations = []
-    if total > STATIC_INTERNAL_BUDGET_KIB * 1024:
+    if section_total > STATIC_INTERNAL_BUDGET_KIB * 1024:
         violations.append(
-            f"static internal {total / 1024:.1f} KiB exceeds the "
+            f"static internal {section_total / 1024:.1f} KiB exceeds the "
             f"{STATIC_INTERNAL_BUDGET_KIB} KiB budget"
         )
+    elif section_total > STATIC_INTERNAL_WARN_KIB * 1024:
+        print(f"WARN: static internal {section_total / 1024:.1f} KiB is above "
+              f"the {STATIC_INTERNAL_WARN_KIB} KiB warn line (docs/MEMORY.md §3)")
     for size, addr, typ, name in big:
         if name not in INTERNAL_BIG_ALLOWLIST:
             violations.append(
