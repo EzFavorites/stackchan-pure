@@ -230,6 +230,11 @@ esp_err_t bsp_camera_init(void);
 /// True once the camera is streaming.
 bool bsp_camera_ready(void);
 
+/// Tear down the DVP camera: STREAMOFF, unmap every mmap buffer and close
+/// the device node. Safe when never initialised; a failed app_camera init
+/// calls this so the fd + PSRAM mappings are not leaked.
+void bsp_camera_deinit(void);
+
 /// Dequeue one frame. Returns a pointer into the driver's mmap buffer,
 /// valid until `bsp_camera_release()` (zero-copy). Expected format is
 /// RGB565 big-endian `BSP_CAMERA_WIDTH x BSP_CAMERA_HEIGHT` (= 153600 B).

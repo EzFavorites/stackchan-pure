@@ -36,6 +36,7 @@ volatile bool s_net_connected;
 char s_net_ip[20] = "0.0.0.0";
 volatile bool s_web_ready;
 volatile bool s_ota_in_flight;
+static portMUX_TYPE s_ota_flag_mux = portMUX_INITIALIZER_UNLOCKED;
 static httpd_handle_t s_server;
 #define WS_MAX_TASKS 3
 volatile int s_ws_tasks;
@@ -63,7 +64,39 @@ static esp_err_t h_root(httpd_req_t *req)
 /* --- control-plane guard --------------------------------------------- */
 bool app_web_is_busy(void)
 {
-    return s_ota_in_flight;
+    return web_ota_in_flight();
+}
+
+/* s_ota_in_flight is read by the control-plane guard loop (same TU) and
+ * toggled by the OTA handler on the httpd task; protect check-then-set /
+ * set-false with a spinlock so a concurrent guard probe can never observe
+ * a half-transition (the guard skips its probe while an upload runs). */
+bool web_ota_begin(void)
+{
+    bool claimed = false;
+    portENTER_CRITICAL(&s_ota_flag_mux);
+    if (!s_ota_in_flight) {
+        s_ota_in_flight = true;
+        claimed = true;
+    }
+    portEXIT_CRITICAL(&s_ota_flag_mux);
+    return claimed;
+}
+
+void web_ota_end(void)
+{
+    portENTER_CRITICAL(&s_ota_flag_mux);
+    s_ota_in_flight = false;
+    portEXIT_CRITICAL(&s_ota_flag_mux);
+}
+
+bool web_ota_in_flight(void)
+{
+    bool v = false;
+    portENTER_CRITICAL(&s_ota_flag_mux);
+    v = s_ota_in_flight;
+    portEXIT_CRITICAL(&s_ota_flag_mux);
+    return v;
 }
 
 /* Returns 0 on success, or a stage code (1..8) describing where the
@@ -131,7 +164,7 @@ static void web_guard_task(void *arg)
     ESP_LOGI(TAG, "web-guard: probing GET /health every 4 s (3 misses -> controlled reset)");
     while (1) {
         vTaskDelay(pdMS_TO_TICKS(4000));
-        if (s_ota_in_flight) {
+        if (web_ota_in_flight()) {
             /* Legitimate long handler: rescue server (8081) remains up. */
             fails = 0;
             continue;

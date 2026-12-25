@@ -282,35 +282,34 @@ esp_err_t h_firmware_update(httpd_req_t *req)
         return web_send_401(req);
     }
 
-    if (s_ota_in_flight) {
+    if (!web_ota_begin()) {
         ESP_LOGW(TAG, "POST /firmware/update — refused, another OTA in flight");
         return web_send_text_status(req, "409 Conflict",
                                 "ota already in flight; retry shortly or after reboot\n");
     }
-    s_ota_in_flight = true;
 
     if (!app_ota_enabled()) {
         ESP_LOGW(TAG, "POST /firmware/update — OTA compiled out");
-        s_ota_in_flight = false;
+        web_ota_end();
         return web_send_text_status(req, "503 Service Unavailable",
                                 "ota disabled in this build (STACKCHAN_OTA_PUBLIC_KEY unset)\n");
     }
 
     size_t clen = req->content_len;
     if (clen > APP_OTA_MAX_REQUEST_BYTES) {
-        s_ota_in_flight = false;
+        web_ota_end();
         return web_send_text_status(req, "413 Payload Too Large",
                                 "ota image exceeds the 4 MiB cap\n");
     }
     if (clen < APP_OTA_HEADER_LEN + APP_OTA_SIGNATURE_LEN) {
-        s_ota_in_flight = false;
+        web_ota_end();
         return web_send_text_status(req, "400 Bad Request", "ota image truncated\n");
     }
 
     uint8_t *body = (uint8_t *)heap_caps_malloc(clen, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     if (body == NULL) body = (uint8_t *)malloc(clen);
     if (body == NULL) {
-        s_ota_in_flight = false;
+        web_ota_end();
         return web_send_text_status(req, "500 Internal Server Error", "out of memory\n");
     }
     size_t got = 0;
@@ -323,7 +322,7 @@ esp_err_t h_firmware_update(httpd_req_t *req)
                 ESP_LOGW(TAG, "POST /firmware/update — upload timed out at %u/%u bytes",
                          (unsigned)got, (unsigned)clen);
                 free(body);
-                s_ota_in_flight = false;
+                web_ota_end();
                 return web_send_text_status(req, "408 Request Timeout",
                                         "ota upload timed out\n");
             }
@@ -331,7 +330,7 @@ esp_err_t h_firmware_update(httpd_req_t *req)
         }
         if (r <= 0) {
             free(body);
-            s_ota_in_flight = false;
+            web_ota_end();
             return web_send_text_status(req, "400 Bad Request", "ota image truncated\n");
         }
         got += (size_t)r;
@@ -346,12 +345,12 @@ esp_err_t h_firmware_update(httpd_req_t *req)
     free(body);
     if (res == APP_OTA_OK) {
         ESP_LOGI(TAG, "http: OTA flush succeeded — soft-resetting in 200 ms to boot the new image");
-        s_ota_in_flight = false;
+        web_ota_end();
         esp_err_t err = web_send_text_status(req, "200 OK", "ota verified + flashed; rebooting\n");
         schedule_restart();
         return err;
     }
-    s_ota_in_flight = false;
+    web_ota_end();
     switch (res) {
     case APP_OTA_DISABLED:
         return web_send_text_status(req, "503 Service Unavailable", "ota disabled in this build\n");

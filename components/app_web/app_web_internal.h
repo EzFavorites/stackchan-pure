@@ -41,6 +41,13 @@ extern volatile int s_ws_tasks;
 /* SSE reconnects after this delay (matches the frontend BACKOFF_MIN_MS). */
 #define SSE_RETRY_MS 1500
 
+/* OTA in-flight flag: spinlock-protected check-then-set / clear, shared
+ * between the OTA handler (app_web_system.c) and the control-plane guard
+ * (app_web.c). Returns true when the slot was claimed, false if busy. */
+bool web_ota_begin(void);
+void web_ota_end(void);
+bool web_ota_in_flight(void);
+
 /* Read-only state routes (app_web_state.c). */
 esp_err_t h_health(httpd_req_t *req);
 esp_err_t h_state(httpd_req_t *req);

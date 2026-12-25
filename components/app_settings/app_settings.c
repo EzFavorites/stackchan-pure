@@ -8,6 +8,7 @@
 #include <freertos/FreeRTOS.h>
 #include <freertos/semphr.h>
 #include <stdio.h>
+#include <math.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -146,6 +147,22 @@ static void opt_float(cJSON *obj, const char *key, float *out)
     if (cJSON_IsNumber(it)) *out = (float)it->valuedouble;
 }
 
+/* Clamp a float field from a PUT body to [lo, hi]; rejects NaN / ±inf by
+ * leaving the previous value in place (a non-finite FOV or trim would
+ * otherwise propagate into the servo maths and drive the head into a
+ * wall). */
+static void opt_float_clamped(cJSON *obj, const char *key, float *out,
+                              float lo, float hi)
+{
+    cJSON *it = cJSON_GetObjectItemCaseSensitive(obj, key);
+    if (!cJSON_IsNumber(it)) return;
+    float v = (float)it->valuedouble;
+    if (!isfinite(v)) return;
+    if (v < lo) v = lo;
+    if (v > hi) v = hi;
+    *out = v;
+}
+
 static bool merge_secret(const char *incoming, const char *current, char *out, size_t cap)
 {
     if (strcmp(incoming, REDACTED) == 0) {
@@ -208,9 +225,14 @@ static bool merge_put(cJSON *body, const app_settings_t *cur, app_settings_t *ou
 
     cJSON *tracker = cJSON_GetObjectItemCaseSensitive(body, "tracker");
     if (cJSON_IsObject(tracker)) {
-        opt_float(tracker, "fov_h_deg", &out->fov_h_deg);
-        opt_float(tracker, "fov_v_deg", &out->fov_v_deg);
-        opt_float(tracker, "target_smoothing_alpha", &out->target_smoothing_alpha);
+        /* FOV / smoothing / trim are float fields: reject non-finite and
+         * clamp into their physical ranges (docs: fov 10..170 deg,
+         * smoothing alpha 0..1 = 1.0 pass-through, trim -90..+90 deg).
+         * A NaN / inf here would poison the tracker + servo maths. */
+        opt_float_clamped(tracker, "fov_h_deg", &out->fov_h_deg, 10.0f, 170.0f);
+        opt_float_clamped(tracker, "fov_v_deg", &out->fov_v_deg, 10.0f, 170.0f);
+        opt_float_clamped(tracker, "target_smoothing_alpha",
+                          &out->target_smoothing_alpha, 0.01f, 1.0f);
         opt_bool(tracker, "flip_x", &out->flip_x);
         opt_bool(tracker, "flip_y", &out->flip_y);
     }
@@ -264,8 +286,8 @@ static bool merge_put(cJSON *body, const app_settings_t *cur, app_settings_t *ou
 
     cJSON *head = cJSON_GetObjectItemCaseSensitive(body, "head");
     if (cJSON_IsObject(head)) {
-        opt_float(head, "pan_trim_deg", &out->pan_trim_deg);
-        opt_float(head, "tilt_trim_deg", &out->tilt_trim_deg);
+        opt_float_clamped(head, "pan_trim_deg", &out->pan_trim_deg, -90.0f, 90.0f);
+        opt_float_clamped(head, "tilt_trim_deg", &out->tilt_trim_deg, -90.0f, 90.0f);
     }
 
     cJSON *appearance = cJSON_GetObjectItemCaseSensitive(body, "appearance");

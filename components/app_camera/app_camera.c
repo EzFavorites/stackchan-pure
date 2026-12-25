@@ -21,6 +21,7 @@
 #include "app_avatar.h"
 #include "app_settings.h"
 #include "app_head.h"
+#include "app_health.h"
 #include "bsp_cores3.h"
 #include "bsp_sd.h"
 #include "camera_frame.h"
@@ -240,6 +241,8 @@ static void camera_task(void *arg)
                 HW_LOGW("camera", "preview blit skipped/failed: %s",
                         esp_err_to_name(berr));
                 app_avatar_force_redraw();
+                app_health_record(APP_EVENT_WARN,
+                                  "camera preview blit failed");
             }
             {
                 int64_t us = t_blit1 - t_blit0;
@@ -257,6 +260,14 @@ static void camera_task(void *arg)
             /* Follow just disabled: release the tracking hold so the head
              * returns to idle, forget the latch + engagement hysteresis and
              * publish a neutral perception (gaze stops tracking). */
+            /* No consumer left for this frame (tracker block is skipped
+             * when follow is false): give it back to the DVP before the
+             * possibly lock-blocked head call so it can refill while we
+             * wait on the head lock. */
+            if (!released) {
+                bsp_camera_release();
+                released = true;
+            }
             app_head_set_track_pose(false, 0.0f, 0.0f);
             tracker_latch_reset(&s_latch);
             tracker_engage_reset(&s_engage);
@@ -276,12 +287,6 @@ static void camera_task(void *arg)
             s_last_step_ms = now;
             tracker_outcome_t o = tracker_step(&s_tracker, data, len, dt_ms);
             bool locked = tracker_latch_step(&s_latch, o.motion, now);
-            if (locked) {
-                app_head_set_track_pose(true, o.target.pan_deg, o.target.tilt_deg);
-            } else if (s_latch_was_locked) {
-                app_head_set_track_pose(false, 0.0f, 0.0f);
-            }
-            s_latch_was_locked = locked;
 
             /* ---- Face cascade gating (mirrors camera.rs) ----
              * Scan ROI centroid: motion candidate -> largest blob;
@@ -335,10 +340,21 @@ static void camera_task(void *arg)
             /* The camera frame is fully consumed here (tracker_step +
              * cascade scan_begin copied its ROI into scratch; the slice
              * reads only scratch). Release the mmap buffer before the
-             * possibly lock-blocked engage + perception publish, so the
-             * DVP can refill it while we wait on avatar / head locks. */
+             * possibly lock-blocked head + engage + perception publish,
+             * so the DVP can refill it while we wait on avatar / head
+             * locks. */
             bsp_camera_release();
             released = true;
+
+            /* Head pose is commanded after the release: set_track_pose
+             * can block on the head lock, and the DVP needs this buffer
+             * back to keep the pipeline full. */
+            if (locked) {
+                app_head_set_track_pose(true, o.target.pan_deg, o.target.tilt_deg);
+            } else if (s_latch_was_locked) {
+                app_head_set_track_pose(false, 0.0f, 0.0f);
+            }
+            s_latch_was_locked = locked;
 
             t_pub0 = esp_timer_get_time();
 
@@ -410,6 +426,9 @@ esp_err_t app_camera_init(void)
     if (xTaskCreate(camera_task, "camera", 4096, NULL, 5, &s_task) != pdPASS) {
         s_task = NULL;
         ESP_LOGW(TAG, "camera task create failed");
+        /* Camera is streaming but has no consumer: tear it down so the
+         * fd + PSRAM mmap buffers are not leaked for the rest of boot. */
+        bsp_camera_deinit();
         return ESP_FAIL;
     }
     s_available = true;
