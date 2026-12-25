@@ -148,15 +148,34 @@ void bsp_py32_get_servo_power_status(bsp_servo_power_status_t *out);
 /// Drive the 12-pixel WS2812 ring through the PY32 fan-out (RGB565 LE).
 esp_err_t bsp_py32_set_leds(const uint16_t *rgb565, size_t count);
 
-/// Init UART1 SCSCL bus (1 Mbps, TX=GPIO6, RX=GPIO7), enable torque.
-/// Deliberately does NOT write a pose: the head task must first read the
-/// live encoder (bsp_servo_read_pose) and anchor its planner there.
+/// Init UART1 SCSCL bus (1 Mbps, TX=GPIO6, RX=GPIO7). Deliberately does
+/// NOT enable torque and does NOT write a pose: the head task must first
+/// call `bsp_servo_anchor_at_boot()` (read encoders torque-off, write the
+/// read position back as the goal, then torque on) so the servos never
+/// dash at power-up.
 esp_err_t bsp_servo_init(void);
+
+/// Boot / wake / re-enable anchor: read the live encoders while the bus is
+/// de-energised, write that position back as the goal (no motion — the
+/// servo ignores goals while torque is off), then enable torque so the
+/// servo holds exactly where it already is. Returns ESP_OK once anchored.
+esp_err_t bsp_servo_anchor_at_boot(void);
 
 /// Command pan/tilt in degrees (pan ±60, tilt ±30). Uses the calibrated
 /// per-degree map from crates/stackchan-firmware/src/head.rs.
 /// The caller is responsible for rate limiting (app_head MotionPlanner).
 esp_err_t bsp_servo_set_pose(float pan_deg, float tilt_deg);
+
+/// Command pan/tilt with an explicit SCSCL move-time + moving-speed window.
+/// `move_time_ms` is the servo's trapezoidal move duration (0 = use the
+/// servo's own speed register; a nonzero value makes the servo arrive at
+/// the goal after that time). `moving_speed` is the max speed in
+/// counts-per-20ms (0 = maximum speed — do NOT use for smooth motion, the
+/// planner maps its own velocity). The head planner issues these at
+/// ~20–25 Hz with move_time ≈ 1.5–2× the send period so consecutive goals
+/// blend into a continuous smooth move (no 50 Hz max-speed twitch).
+esp_err_t bsp_servo_set_pose_timed(float pan_deg, float tilt_deg,
+                                   uint16_t move_time_ms, uint16_t moving_speed);
 
 /// Per-unit servo trims in degrees (mirrors head.pan_trim_deg /
 /// head.tilt_trim_deg from STACKCHAN.RON). Applied on the next pose write

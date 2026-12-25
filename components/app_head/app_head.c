@@ -1,6 +1,9 @@
 #include "app_head.h"
 #include "app_health.h"
 #include "bsp_cores3.h"
+#include "head_planner.h"
+#include "hw_trace.h"
+
 
 #include <esp_log.h>
 #include <esp_random.h>
@@ -36,9 +39,16 @@ static const char *TAG = "app/head";
 #define MIN_TILT_DEG 0.0f
 #define MAX_TILT_DEG 30.0f
 
-#define MAX_SPEED_DEG_PER_S 120.0f
-#define MAX_ACCEL_DEG_PER_S2 600.0f
-#define SETTLE_EPS_DEG 0.02f
+/* Command cadence: ~25 Hz timed SCSCL writes with move_time ≈ 2× the send
+ * period so consecutive goals blend into a continuous move (no 50 Hz
+ * max-speed twitch). Deadband suppresses sub-0.1° writes; the planner
+ * holds still once settled. */
+#define HEAD_CMD_PERIOD_MS 40u
+#define HEAD_CMD_MOVE_TIME_MS (2u * HEAD_CMD_PERIOD_MS)
+#define HEAD_CMD_DEADBAND_DEG 0.1f
+/* Still-window after a boot/wake/re-enable anchor: the head holds its pose
+ * (no idle drift) for this long so it settles before the first drift. */
+#define HEAD_GRACE_MS 4000u
 
 /* Safety net cadence / thresholds (same values as Rust main.rs). */
 #define POSITION_POLL_EVERY 50      /* 1 Hz at 50 Hz ticks */
@@ -49,13 +59,8 @@ static const char *TAG = "app/head";
 #define SAG_HOLD_MS 3000u
 #define LOW_VOLTAGE_DV 46           /* pause head motion below 4.6 V */
 
-typedef struct {
-    float pos;
-    float vel;
-} axis_t;
-
-static axis_t s_pan;
-static axis_t s_tilt;
+static head_axis_t s_pan;
+static head_axis_t s_tilt;
 
 static SemaphoreHandle_t s_lock;
 static TaskHandle_t s_task;
@@ -112,7 +117,13 @@ static float s_actual_tilt;
 
 static float s_idle_pan;
 static float s_idle_tilt;
+static int s_idle_dir;                 /* +1 drift out, -1 drift back (ping-pong) */
 static uint32_t s_idle_next_ms;
+/* End of the boot/wake/re-enable still-window; idle drift is suppressed
+ * while head_in_grace(now, s_grace_until) is true. */
+static uint32_t s_grace_until;
+/* 1 Hz rate limiter for the [hw]head pose trace (the loop runs at 50 Hz). */
+static uint32_t s_last_pose_log_ms;
 
 static uint32_t now_ms(void)
 {
@@ -124,36 +135,6 @@ static float clampf(float v, float lo, float hi)
     if (v < lo) return lo;
     if (v > hi) return hi;
     return v;
-}
-
-static float axis_step(axis_t *a, float target, float dt, float max_speed, float max_accel)
-{
-    if (!isfinite(target) || !isfinite(dt) || !(dt > 0.0f)) return a->pos;
-    float err = target - a->pos;
-    float dist = fabsf(err);
-    if (dist <= SETTLE_EPS_DEG && fabsf(a->vel) <= max_accel * dt) {
-        a->pos = target;
-        a->vel = 0.0f;
-        return a->pos;
-    }
-    float dir = err >= 0.0f ? 1.0f : -1.0f;
-    float accel_step = max_accel * dt;
-    float v_stop = 0.5f * (sqrtf(accel_step * accel_step + 8.0f * max_accel * dist) - accel_step);
-    float desired = dir * (max_speed < v_stop ? max_speed : v_stop);
-    float max_dv = max_accel * dt;
-    float dv = desired - a->vel;
-    if (dv > max_dv) dv = max_dv;
-    if (dv < -max_dv) dv = -max_dv;
-    float next_vel = a->vel + dv;
-    float step = next_vel * dt;
-    if (fabsf(step) >= dist) {
-        a->pos = target;
-        a->vel = 0.0f;
-    } else {
-        a->pos += step;
-        a->vel = next_vel;
-    }
-    return a->pos;
 }
 
 static void head_task(void *arg)
@@ -237,9 +218,9 @@ static void head_task(void *arg)
                 xSemaphoreGive(s_lock);
                 continue;
             } else {
-                esp_err_t te = bsp_servo_set_torque(true);
+                esp_err_t te = bsp_servo_anchor_at_boot();
                 if (te != ESP_OK) {
-                    ESP_LOGW(TAG, "head: servo torque re-enable failed: %s (retry next tick)",
+                    ESP_LOGW(TAG, "head: servo anchor re-enable failed: %s (retry next tick)",
                              esp_err_to_name(te));
                     xSemaphoreGive(s_lock);
                     continue;
@@ -252,6 +233,7 @@ static void head_task(void *arg)
             s_sync_retry_ticks = 0;
             s_last_sent_valid = false;
             s_idle_next_ms = 0;
+            s_grace_until = now + HEAD_GRACE_MS;
             s_last_cmd_ms = now;
             ESP_LOGI(TAG, "head: servo switch on — re-anchoring from feedback");
         }
@@ -280,9 +262,9 @@ static void head_task(void *arg)
 
         /* ---- wake: restore torque, then force a feedback re-anchor ---- */
         if (s_sleep_torque_dropped) {
-            esp_err_t te = bsp_servo_set_torque(true);
+            esp_err_t te = bsp_servo_anchor_at_boot();
             if (te != ESP_OK) {
-                ESP_LOGW(TAG, "head: wake torque re-enable failed: %s (retry next tick)",
+                ESP_LOGW(TAG, "head: wake anchor re-enable failed: %s (retry next tick)",
                          esp_err_to_name(te));
                 xSemaphoreGive(s_lock);
                 continue;
@@ -291,7 +273,9 @@ static void head_task(void *arg)
             s_torque_off = false;
             s_needs_sync = true;
             s_sync_retry_ticks = 0;
-            ESP_LOGI(TAG, "head: wake — servo torque re-enabled");
+            s_idle_next_ms = 0;
+            s_grace_until = now + HEAD_GRACE_MS;
+            ESP_LOGI(TAG, "head: wake — servo anchored + torque re-enabled");
         }
 
         /* ---- pick the target pose ---- */
@@ -300,6 +284,7 @@ static void head_task(void *arg)
         }
         float goal_pan;
         float goal_tilt;
+        bool idle_move = false;
         if (s_dance_active) {
             goal_pan = s_dance_pan;
             goal_tilt = s_dance_tilt;
@@ -310,11 +295,23 @@ static void head_task(void *arg)
             goal_pan = s_hold_pan;
             goal_tilt = s_hold_tilt;
         } else {
-            if (s_idle_next_ms == 0 || (int32_t)(now - s_idle_next_ms) >= 0) {
-                /* Idle drift: small random pose within the core range. */
-                s_idle_pan = (float)((int)(esp_random() % 17) - 8);
-                s_idle_tilt = (float)(esp_random() % 9);
-                s_idle_next_ms = now + 5000 + (esp_random() % 5000);
+            /* Idle: hold the pose through the grace window, then drift in
+             * small relative ping-pong steps (never an absolute random jump)
+             * on an 8-15 s cadence. */
+            idle_move = true;
+            if (!head_in_grace(now, s_grace_until) &&
+                (s_idle_next_ms == 0 || (int32_t)(now - s_idle_next_ms) >= 0)) {
+                float np = s_idle_pan, nt = s_idle_tilt;
+                head_idle_target(s_idle_pan, s_idle_tilt, s_idle_dir, esp_random,
+                                 &np, &nt,
+                                 -MAX_PAN_DEG, MAX_PAN_DEG,
+                                 MIN_TILT_DEG, MAX_TILT_DEG);
+                s_idle_pan = np;
+                s_idle_tilt = nt;
+                s_idle_dir = (s_idle_dir >= 0) ? -1 : 1; /* out, then back */
+                s_idle_next_ms = now + head_idle_interval(
+                    HEAD_IDLE_INTERVAL_MIN_MS, HEAD_IDLE_INTERVAL_MAX_MS,
+                    esp_random);
             }
             goal_pan = s_idle_pan;
             goal_tilt = s_idle_tilt;
@@ -334,11 +331,11 @@ static void head_task(void *arg)
             s_last_cmd_ms = now;
         }
 
-        /* ---- idle torque release: re-enable on a new goal, then sync ---- */
+        /* ---- idle torque release: re-anchor on a new goal, then sync ---- */
         if (s_torque_off && !s_sleep_torque_dropped && goal_changed) {
-            esp_err_t te = bsp_servo_set_torque(true);
+            esp_err_t te = bsp_servo_anchor_at_boot();
             if (te != ESP_OK) {
-                ESP_LOGW(TAG, "head: torque re-enable failed: %s; will retry next tick",
+                ESP_LOGW(TAG, "head: torque re-enable (anchor) failed: %s; will retry next tick",
                          esp_err_to_name(te));
                 xSemaphoreGive(s_lock);
                 continue;
@@ -346,6 +343,7 @@ static void head_task(void *arg)
             s_torque_off = false;
             s_needs_sync = true;
             s_sync_retry_ticks = 0;
+            s_grace_until = now + HEAD_GRACE_MS;
             ESP_LOGI(TAG, "head: torque re-enabled (operator commanded new pose)");
         }
 
@@ -359,8 +357,10 @@ static void head_task(void *arg)
                 if (re == ESP_OK) {
                     s_pan.pos = ap;
                     s_pan.vel = 0.0f;
+                    s_pan.acc = 0.0f;
                     s_tilt.pos = at;
                     s_tilt.vel = 0.0f;
+                    s_tilt.acc = 0.0f;
                     s_last_sent_pan = ap;
                     s_last_sent_tilt = at;
                     s_last_sent_valid = true;
@@ -396,27 +396,41 @@ static void head_task(void *arg)
             target_pan = clampf(goal_pan + s_off_yaw, -MAX_PAN_DEG, MAX_PAN_DEG);
             target_tilt = clampf(goal_tilt + s_off_tilt, MIN_TILT_DEG, MAX_TILT_DEG);
         }
-        float pan = axis_step(&s_pan, target_pan, HEAD_DT_S,
-                              MAX_SPEED_DEG_PER_S, MAX_ACCEL_DEG_PER_S2);
-        float tilt = axis_step(&s_tilt, target_tilt, HEAD_DT_S,
-                               MAX_SPEED_DEG_PER_S, MAX_ACCEL_DEG_PER_S2);
+        const head_motion_profile_t *prof =
+            idle_move ? &HEAD_PROFILE_IDLE : &HEAD_PROFILE_ACTIVE;
+        float pan = head_axis_step(&s_pan, target_pan, HEAD_DT_S, prof);
+        float tilt = head_axis_step(&s_tilt, target_tilt, HEAD_DT_S, prof);
 
-        bool settled = fabsf(pan - target_pan) < 0.05f && fabsf(tilt - target_tilt) < 0.05f;
-        bool need_write = !s_last_sent_valid ||
-                          fabsf(pan - s_last_sent_pan) > 0.02f ||
-                          fabsf(tilt - s_last_sent_tilt) > 0.02f;
+        bool settled = head_axis_settled(&s_pan, target_pan) &&
+                       head_axis_settled(&s_tilt, target_tilt);
+        /* Timed SCSCL writes at ~HEAD_CMD_PERIOD_MS cadence with a 0.1°
+         * deadband: consecutive goals blend into a continuous move, and no
+         * writes are issued once the pose is settled. */
+        bool pose_moved = fabsf(pan - s_last_sent_pan) > HEAD_CMD_DEADBAND_DEG ||
+                          fabsf(tilt - s_last_sent_tilt) > HEAD_CMD_DEADBAND_DEG;
+        bool cadence_due = !s_last_sent_valid ||
+                           (int32_t)(now - s_last_sent_ms) >= (int32_t)HEAD_CMD_PERIOD_MS;
+        bool need_write = !settled && (pose_moved || !s_last_sent_valid) && cadence_due;
         if (need_write) {
-            esp_err_t we = bsp_servo_set_pose(pan, tilt);
+            esp_err_t we = bsp_servo_set_pose_timed(pan, tilt, HEAD_CMD_MOVE_TIME_MS, 0);
             if (we == ESP_OK) {
                 s_last_sent_valid = true;
                 s_last_sent_pan = pan;
                 s_last_sent_tilt = tilt;
                 s_last_sent_ms = now;
+                /* Rate-limited [hw]head pose trace for device-side motion check. */
+                if ((int32_t)(now - s_last_pose_log_ms) >= 1000) {
+                    s_last_pose_log_ms = now;
+                    HW_LOGI("head", "pose=(%.1f, %.1f) goal=(%.1f, %.1f) idle=%d grace=%d settled=%d",
+                            pan, tilt, target_pan, target_tilt,
+                            idle_move ? 1 : 0, head_in_grace(now, s_grace_until) ? 1 : 0,
+                            settled ? 1 : 0);
+                }
             } else {
                 /* Partial write may have moved one axis: re-anchor first. */
                 s_needs_sync = true;
                 s_sync_retry_ticks = 0;
-                ESP_LOGW(TAG, "head: SCServo write failed: %s", esp_err_to_name(we));
+                ESP_LOGW(TAG, "head: SCServo timed write failed: %s", esp_err_to_name(we));
             }
         }
 
@@ -555,7 +569,9 @@ esp_err_t app_head_init(void)
     s_lock = xSemaphoreCreateMutex();
     if (s_lock == NULL) return ESP_ERR_NO_MEM;
     s_last_sent_valid = false;
-    s_torque_off = !s_enabled;
+    /* bsp_servo_init no longer energises the servos; the first head_task
+     * tick anchors (read → write → torque-on), so start with torque off. */
+    s_torque_off = true;
     s_sleep_torque_dropped = false;
     s_disabled_torque_dropped = false;
     s_needs_sync = true;
@@ -569,8 +585,11 @@ esp_err_t app_head_init(void)
     s_last_goal_pan = 0.0f;
     s_last_goal_tilt = 0.0f;
     s_last_cmd_ms = now_ms();
-    s_pan = (axis_t){0.0f, 0.0f};
-    s_tilt = (axis_t){0.0f, 0.0f};
+    s_pan = (head_axis_t){0.0f, 0.0f, 0.0f};
+    s_tilt = (head_axis_t){0.0f, 0.0f, 0.0f};
+    s_idle_dir = 1;
+    s_grace_until = 0;
+    s_last_pose_log_ms = 0;
     if (xTaskCreate(head_task, "app_head", 4096, NULL, 5, &s_task) != pdPASS) {
         return ESP_FAIL;
     }
@@ -749,7 +768,7 @@ esp_err_t app_head_set_torque(bool enabled)
     if (enabled && (!s_enabled || !bsp_servo_is_initialized())) {
         return ESP_OK;
     }
-    esp_err_t err = bsp_servo_set_torque(enabled);
+    esp_err_t err = enabled ? bsp_servo_anchor_at_boot() : bsp_servo_set_torque(false);
     if (s_lock != NULL) {
         xSemaphoreTake(s_lock, portMAX_DELAY);
         if (err == ESP_OK) {
@@ -758,6 +777,7 @@ esp_err_t app_head_set_torque(bool enabled)
                 s_sleep_torque_dropped = false;
                 s_needs_sync = true;
                 s_sync_retry_ticks = 0;
+                s_grace_until = now_ms() + HEAD_GRACE_MS;
             } else {
                 s_last_sent_valid = false;
                 s_needs_sync = true;
