@@ -56,20 +56,37 @@ static void log_internal_heap(const char *where)
  * WS state) and runtime headroom; below it the component is skipped. */
 #define MEM_RESERVE_KIB 24u
 
+/* BLE is the heavy exception: the esp32 BT controller (libbtdm_app, the
+ * `emi` heap behind "BLE_INIT: Malloc failed" / assert emi.c 164) needs a
+ * large INTERNAL|DMA|8BIT block at init, far more than the generic 24 KiB
+ * reserve. Real unit at 96f117a: `mem[ble]: internal=39 KiB` then
+ * "BLE_INIT: Malloc failed" -> "Guru Meditation: Interrupt wdt timeout on
+ * CPU0" -> 3x recovery. BLE must be gated so the device still boots with
+ * audio/wake_word/HTTP80 running; the threshold sits above the measured
+ * 39 KiB failure with margin. BLE is deliberately NOT moved before
+ * wake_word: WakeNet (esp-sr) needs its own large internal block, so
+ * putting BLE first would starve the wake path on a normal boot. */
+#define MEM_RESERVE_KIB_BLE 56u
+
 /* Return true when the internal-RAM reserve still holds; otherwise log a
  * WARN, record a health event, and skip the optional component. Main task
  * only, called during boot before the component's own allocation. */
-static bool mem_gate(const char *name)
+static bool mem_gate_reserve(const char *name, unsigned reserve_kib)
 {
     size_t free_internal = heap_caps_get_free_size(MALLOC_CAP_INTERNAL);
-    if (free_internal >= (size_t)MEM_RESERVE_KIB * 1024u) return true;
+    if (free_internal >= (size_t)reserve_kib * 1024u) return true;
     char msg[96];
     snprintf(msg, sizeof(msg),
              "mem: skipped %s (%u KiB internal < %u KiB reserve)",
-             name, (unsigned)(free_internal / 1024u), (unsigned)MEM_RESERVE_KIB);
+             name, (unsigned)(free_internal / 1024u), reserve_kib);
     ESP_LOGW(TAG, "%s", msg);
     app_health_record(APP_EVENT_WARN, msg);
     return false;
+}
+
+static bool mem_gate(const char *name)
+{
+    return mem_gate_reserve(name, MEM_RESERVE_KIB);
 }
 
 /* Supervisor pre-reset hook: release servo holding torque before a
@@ -347,7 +364,7 @@ void app_main(void)
     }
     log_internal_heap("ble");
     bool ble_up = false;
-    if (mem_gate("ble")) {
+    if (mem_gate_reserve("ble", MEM_RESERVE_KIB_BLE)) {
         err = app_ble_init();
         if (err != ESP_OK) {
             ESP_LOGW(TAG, "ble init failed: %s", esp_err_to_name(err));

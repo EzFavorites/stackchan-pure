@@ -52,7 +52,7 @@ ESP32-S3 只有 512 KiB 内部 SRAM（部分被 cache/外设/ROM 占用）。实
 
 顺序原则：`rescue > wifi/settings > 关键控制面（HTTP80/MCP/console/time/mdns）> 必需外设（audio/display/avatar/head/sensors）> 可选重组件（camera/wake/espnow/ble/desktop）`。
 
-- 可选重组件各自按 `heap_caps_get_free_size(MALLOC_CAP_INTERNAL)` 门槛 gated：低于预留（默认 **24 KiB**，集中宏 `MEM_RESERVE_KIB`）则 skip，打 `ESP_LOGW` + `app_health_record(APP_EVENT_WARN, …)`。可选组件（camera/wake/espnow/ble/desktop）没有自己的 health beat 通道，skip 时**不** disable channel；只有带 beat 的组件（audio/head/input/avatar/mdns/time）init 失败才 `app_health_disable_channel(对应通道)`。
+- 可选重组件各自按 `heap_caps_get_free_size(MALLOC_CAP_INTERNAL)` 门槛 gated：低于预留（默认 **24 KiB**，集中宏 `MEM_RESERVE_KIB`；BLE 例外为 **56 KiB**，宏 `MEM_RESERVE_KIB_BLE`——esp32 BT controller 的 `emi` 内部块在 39 KiB 空闲时实测 `BLE_INIT: Malloc failed` → assert emi.c 164 → WDT 复位，因此 BLE 用更高的专用门槛，避免低内存时拖垮整机；BLE 保持在 wake_word 之后，WakeNet 自身需要大块内部 RAM，先起 BLE 会饿死唤醒路径）则 skip，打 `ESP_LOGW` + `app_health_record(APP_EVENT_WARN, …)`。可选组件（camera/wake/espnow/ble/desktop）没有自己的 health beat 通道，skip 时**不** disable channel；只有带 beat 的组件（audio/head/input/avatar/mdns/time）init 失败才 `app_health_disable_channel(对应通道)`。
 - 可选组件失败**绝不能**拖垮 HTTP 80；控制面必须先于它们启动。
 - 每个可选组件前打印 `log_internal_heap("<name>")`。
 
