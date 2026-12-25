@@ -238,7 +238,22 @@ static void camera_task(void *arg)
             s_perf.fetch_sum += us;
             if (us > s_perf.fetch_max) s_perf.fetch_max = us;
         }
-        if (err != ESP_OK) {
+        /* A short frame (len < CAMERA_FRAME_BYTES) is a broken-stream
+         * signal too. bsp_camera_fetch returns ESP_OK for a truncated
+         * DVP buffer (it never inspects bytesused), so without this
+         * check the camera task would process the short frame at full
+         * speed (busy loop) while the DVP worker also spins -> the IDLE
+         * task starves and TaskWdt resets the system. Count it on the
+         * same s_consec_fails / CAM_STOP_ON_FAIL path so the stream is
+         * stopped and backed off instead of spinning forever. */
+        bool frame_bad = (err != ESP_OK) || (len < CAMERA_FRAME_BYTES);
+        if (frame_bad) {
+            bool short_frame = (err == ESP_OK);
+            if (short_frame) {
+                /* Truncated frame: fetch held the buffer; return it to
+                 * the DVP before stopping or delaying. */
+                bsp_camera_release();
+            }
             s_perf.fails++;
             s_consec_fails++;
             if (s_consec_fails >= CAM_STOP_ON_FAIL) {
@@ -251,11 +266,15 @@ static void camera_task(void *arg)
                 if (bsp_camera_streaming()) {
                     bsp_camera_stop_streaming();
                 }
-                HW_LOGW("camera", "fetch fail x%u -> stop DVP %lu ms",
+                HW_LOGW("camera", "%s x%u -> stop DVP %lu ms",
+                        short_frame ? "short frame" : "fetch fail",
                         (unsigned)CAM_STOP_ON_FAIL,
                         (unsigned long)CAM_STOP_BACKOFF_MS);
             } else if (s_perf.fails == 1 || (s_perf.fails % 64u) == 0) {
-                HW_LOGW("camera", "fetch fail #%u", (unsigned)s_perf.fails);
+                HW_LOGW("camera", "%s #%u%s",
+                        short_frame ? "short frame" : "fetch fail",
+                        (unsigned)s_perf.fails,
+                        short_frame ? " (truncated)" : "");
             }
             vTaskDelay(pdMS_TO_TICKS(CAM_IDLE_POLL_MS));
             continue;
