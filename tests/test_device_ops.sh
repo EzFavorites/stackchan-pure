@@ -63,7 +63,7 @@ echo "ok"
 
 echo "== device ops: guard subcommand wired in device.sh =="
 # guard without a real device should error (no port) but not crash.
-if "$SH" guard >"$TMP/g.out" 2>&1; then
+if "$SH" guard /dev/cu.usbmodemNOPE >"$TMP/g.out" 2>&1; then
     fail "guard with no port should fail"
 fi
 echo "ok"
