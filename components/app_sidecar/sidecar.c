@@ -189,8 +189,26 @@ static void sidecar_failure(const char *toast_msg, const char *reason)
 static int16_t *capture_window(uint32_t duration_ms, size_t *out_count)
 {
     *out_count = 0;
-    if (app_audio_capture_start(duration_ms) != ESP_OK) return NULL;
     uint32_t deadline = sc_now_ms() + duration_ms + 3000u;
+
+    /* A listen is requested right after the wake_chirp (or a camera chirp)
+     * starts playing. The TX gate is active for the chirp + TX_GATE_TAIL_MS,
+     * so starting the capture immediately would record the chirp's tail in
+     * the first ~250 ms of the window. Wait for the gate to clear before
+     * opening the capture, bounded by the same poll deadline used below. */
+    if (app_audio_tx_gate_active()) {
+        ESP_LOGI(TAG, "capture waiting for TX gate to clear (max %ums)",
+                 (unsigned)(duration_ms + 3000u));
+        while (app_audio_tx_gate_active()) {
+            if ((int32_t)(sc_now_ms() - deadline) >= 0) {
+                ESP_LOGW(TAG, "capture aborted: TX gate never cleared");
+                return NULL;
+            }
+            vTaskDelay(pdMS_TO_TICKS(10));
+        }
+    }
+
+    if (app_audio_capture_start(duration_ms) != ESP_OK) return NULL;
     int16_t *pcm = NULL;
     size_t count = 0;
     while (!app_audio_capture_poll(&pcm, &count)) {
