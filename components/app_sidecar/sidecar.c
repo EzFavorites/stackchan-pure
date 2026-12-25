@@ -1,5 +1,7 @@
 #include "app_sidecar.h"
 
+#include "audio_resample.h"
+
 #include "app_audio.h"
 #include "app_avatar.h"
 #include "app_health.h"
@@ -187,8 +189,26 @@ static void sidecar_failure(const char *toast_msg, const char *reason)
 static int16_t *capture_window(uint32_t duration_ms, size_t *out_count)
 {
     *out_count = 0;
-    if (app_audio_capture_start(duration_ms) != ESP_OK) return NULL;
     uint32_t deadline = sc_now_ms() + duration_ms + 3000u;
+
+    /* A listen is requested right after the wake_chirp (or a camera chirp)
+     * starts playing. The TX gate is active for the chirp + TX_GATE_TAIL_MS,
+     * so starting the capture immediately would record the chirp's tail in
+     * the first ~250 ms of the window. Wait for the gate to clear before
+     * opening the capture, bounded by the same poll deadline used below. */
+    if (app_audio_tx_gate_active()) {
+        ESP_LOGI(TAG, "capture waiting for TX gate to clear (max %ums)",
+                 (unsigned)(duration_ms + 3000u));
+        while (app_audio_tx_gate_active()) {
+            if ((int32_t)(sc_now_ms() - deadline) >= 0) {
+                ESP_LOGW(TAG, "capture aborted: TX gate never cleared");
+                return NULL;
+            }
+            vTaskDelay(pdMS_TO_TICKS(10));
+        }
+    }
+
+    if (app_audio_capture_start(duration_ms) != ESP_OK) return NULL;
     int16_t *pcm = NULL;
     size_t count = 0;
     while (!app_audio_capture_poll(&pcm, &count)) {
@@ -234,15 +254,23 @@ static sidecar_result_t post_pcm(const sidecar_endpoint_t *ep,
 
     sidecar_result_t result = SIDECAR_ERR_READ;
     int body_len = (int)(count * sizeof(int16_t));
-    int64_t t0_ms = sc_now_ms();
+
     if (esp_http_client_open(client, body_len) != ESP_OK) {
         result = SIDECAR_ERR_CONNECT;
         goto out;
     }
+    /* Total budget for the whole POST (open+write+headers+read); the
+     * per-call timeout_ms only bounds a single write/read, so a dribbling
+     * peer could otherwise pin the sidecar task. */
+    uint32_t post_deadline = sc_now_ms() + REQUEST_TIMEOUT_MS;
     {
         const char *ptr = (const char *)pcm;
         int remaining = body_len;
         while (remaining > 0) {
+            if ((int32_t)(sc_now_ms() - post_deadline) >= 0) {
+                result = SIDECAR_ERR_TIMEOUT;
+                goto out;
+            }
             int w = esp_http_client_write(client, ptr, remaining);
             if (w <= 0) {
                 result = SIDECAR_ERR_WRITE;
@@ -253,7 +281,7 @@ static sidecar_result_t post_pcm(const sidecar_endpoint_t *ep,
         }
     }
     if (esp_http_client_fetch_headers(client) < 0) {
-        result = ((sc_now_ms() - t0_ms) >= (uint32_t)(REQUEST_TIMEOUT_MS - 500))
+        result = ((int32_t)(sc_now_ms() - post_deadline) >= 0)
                      ? SIDECAR_ERR_TIMEOUT : SIDECAR_ERR_READ;
         goto out;
     }
@@ -268,6 +296,10 @@ static sidecar_result_t post_pcm(const sidecar_endpoint_t *ep,
     {
         int total = 0;
         while (total < (int)resp_cap - 1) {
+            if ((int32_t)(sc_now_ms() - post_deadline) >= 0) {
+                result = SIDECAR_ERR_TIMEOUT;
+                goto out;
+            }
             int n = esp_http_client_read(client, resp + total, (int)resp_cap - 1 - total);
             if (n <= 0) break;
             total += n;
@@ -363,7 +395,16 @@ static void dispatch_audio(const sidecar_endpoint_t *ep, const char *audio_url,
     }
     body = (uint8_t *)sidecar_alloc(AUDIO_BODY_MAX_BYTES);
     if (body == NULL) goto out;
+    /* Total budget for the whole audio transfer (open+headers+read); the
+     * per-call timeout_ms only bounds a single esp_http_client_read, so a
+     * dribbling peer could otherwise pin the sidecar task forever. */
+    uint32_t fetch_deadline = sc_now_ms() + AUDIO_FETCH_TIMEOUT_MS;
     while (body_len < AUDIO_BODY_MAX_BYTES) {
+        if ((int32_t)(sc_now_ms() - fetch_deadline) >= 0) {
+            ESP_LOGW(TAG, "audio fetch timed out after %u ms",
+                     (unsigned)AUDIO_FETCH_TIMEOUT_MS);
+            goto out;
+        }
         int n = esp_http_client_read(client, (char *)body + body_len,
                                      (int)(AUDIO_BODY_MAX_BYTES - body_len));
         if (n <= 0) break;
@@ -374,13 +415,24 @@ static void dispatch_audio(const sidecar_endpoint_t *ep, const char *audio_url,
         goto out;
     }
     {
-        int16_t *samples = (int16_t *)sidecar_alloc(body_len);
-        if (samples == NULL) goto out;
-        memcpy(samples, body, body_len);
+        /* The agent serves 16 kHz s16 PCM (Accept above), but the BSP TX
+         * codec runs at 24 kHz. Resample 3:2 before enqueueing playback so
+         * TTS replies play at the correct pitch/speed instead of 1.5x fast
+         * and a minor third high. */
+        int16_t *samples16 = (int16_t *)body;
         size_t sample_count = body_len / 2;
-        ESP_LOGI(TAG, "audio fetch %u samples, enqueue playback",
-                 (unsigned)sample_count);
-        app_audio_play_pcm_owned(samples, sample_count);
+        size_t out_count = audio_resample_16k_to_24k_count(sample_count);
+        int16_t *samples24 = (int16_t *)sidecar_alloc(out_count * sizeof(int16_t));
+        if (samples24 == NULL) goto out;
+        size_t written = audio_resample_16k_to_24k(samples16, sample_count,
+                                                   samples24, out_count);
+        if (written == 0) {
+            heap_caps_free(samples24);
+            goto out;
+        }
+        ESP_LOGI(TAG, "audio fetch %u samples @16k -> %u @24k, enqueue playback",
+                 (unsigned)sample_count, (unsigned)written);
+        app_audio_play_pcm_owned(samples24, written);
     }
 out:
     if (body != NULL) heap_caps_free(body);

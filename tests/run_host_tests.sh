@@ -4,6 +4,7 @@
 #   - face renderer golden CRCs vs Rust  (run_face_tests.sh)
 #   - WakeNet audio framing / ring       (wake_framer.c)
 #   - speech priority queue / eviction   (audio_queue.c)
+#   - sidecar 16k -> 24k TTS resampler   (audio_resample.c)
 set -euo pipefail
 
 TESTS_DIR="$(cd "$(dirname "$0")" && pwd)"
@@ -40,8 +41,17 @@ echo "== audio_queue =="
     -I"$FIRMWARE_DIR/components/app_audio/include" \
     "$TESTS_DIR/test_audio_queue.c" \
     "$FIRMWARE_DIR/components/app_audio/audio_queue.c" \
+    "$FIRMWARE_DIR/components/app_audio/audio_priority.c" \
     -o "$OUT_DIR/test_audio_queue"
 "$OUT_DIR/test_audio_queue"
+
+echo "== audio_resample (16k -> 24k sidecar TTS) =="
+"$CC" -std=c11 -O2 -Wall -Wextra \
+    -I"$FIRMWARE_DIR/components/app_sidecar/include" \
+    "$TESTS_DIR/test_audio_resample.c" \
+    "$FIRMWARE_DIR/components/app_sidecar/audio_resample.c" \
+    -lm -o "$OUT_DIR/test_audio_resample"
+"$OUT_DIR/test_audio_resample"
 
 echo "== esp_now_proto =="
 "$CC" -std=c11 -O2 -Wall -Wextra \

@@ -1,4 +1,5 @@
 #include "audio_queue.h"
+#include "audio_priority.h"
 
 #include <stdio.h>
 #include <string.h>
@@ -48,6 +49,50 @@ static void test_priority_order(void)
     check(audio_queue_should_preempt(APP_AUDIO_PRIORITY_NORMAL,
                                      APP_AUDIO_PRIORITY_BACKGROUND),
           "Normal preempts idle (Background)");
+}
+
+/* Phrase -> priority contract: barge-in chirps are IMPORTANT (preempt a
+ * playing normal reply), baked TTS phrases and the probe stay NORMAL. */
+static void test_phrase_priority_mapping(void)
+{
+    check(app_audio_priority_for_phrase("wake_chirp") == APP_AUDIO_PRIORITY_IMPORTANT,
+          "wake_chirp is IMPORTANT");
+    check(app_audio_priority_for_phrase("pickup_chirp") == APP_AUDIO_PRIORITY_IMPORTANT,
+          "pickup_chirp is IMPORTANT");
+    check(app_audio_priority_for_phrase("startle_chirp") == APP_AUDIO_PRIORITY_IMPORTANT,
+          "startle_chirp is IMPORTANT");
+    check(app_audio_priority_for_phrase("low_battery_chirp") == APP_AUDIO_PRIORITY_IMPORTANT,
+          "low_battery_chirp is IMPORTANT");
+    check(app_audio_priority_for_phrase("camera_mode_entered_chirp") == APP_AUDIO_PRIORITY_IMPORTANT,
+          "camera_mode_entered_chirp is IMPORTANT");
+    check(app_audio_priority_for_phrase("camera_mode_exited_chirp") == APP_AUDIO_PRIORITY_IMPORTANT,
+          "camera_mode_exited_chirp is IMPORTANT");
+    check(app_audio_priority_for_phrase("greeting") == APP_AUDIO_PRIORITY_NORMAL,
+          "greeting is NORMAL");
+    check(app_audio_priority_for_phrase("acknowledge_name") == APP_AUDIO_PRIORITY_NORMAL,
+          "acknowledge_name is NORMAL");
+    check(app_audio_priority_for_phrase("battery_low") == APP_AUDIO_PRIORITY_NORMAL,
+          "battery_low is NORMAL");
+    check(app_audio_priority_for_phrase("__probe__") == APP_AUDIO_PRIORITY_NORMAL,
+          "__probe__ is NORMAL");
+    check(app_audio_priority_for_phrase(NULL) == APP_AUDIO_PRIORITY_NORMAL,
+          "NULL phrase is NORMAL");
+    check(app_audio_priority_for_phrase("unknown_phrase") == APP_AUDIO_PRIORITY_NORMAL,
+          "unknown phrase is NORMAL");
+}
+
+/* IMPORTANT preempts an in-flight NORMAL slot (the barge-in contract). */
+static void test_important_preempts_normal(void)
+{
+    check(audio_queue_should_preempt(APP_AUDIO_PRIORITY_IMPORTANT,
+                                     APP_AUDIO_PRIORITY_NORMAL),
+          "IMPORTANT preempts NORMAL in-flight");
+    check(!audio_queue_should_preempt(APP_AUDIO_PRIORITY_NORMAL,
+                                      APP_AUDIO_PRIORITY_IMPORTANT),
+          "NORMAL does not preempt IMPORTANT in-flight");
+    check(audio_queue_should_preempt(APP_AUDIO_PRIORITY_CRITICAL,
+                                     APP_AUDIO_PRIORITY_IMPORTANT),
+          "CRITICAL preempts IMPORTANT in-flight");
 }
 
 /* Same-priority enqueue is FIFO; pop returns oldest first. */
@@ -182,6 +227,8 @@ int main(void)
 {
     printf("audio_queue host tests\n");
     test_priority_order();
+    test_phrase_priority_mapping();
+    test_important_preempts_normal();
     test_fifo_same_priority();
     test_pop_highest_priority();
     test_full_drops_non_critical();

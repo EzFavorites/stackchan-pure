@@ -25,6 +25,12 @@
  * still picks up) and while sleep mode is active. `framer.reset()` on a
  * gate drops any partial chunk so pre/post-gate audio is never stitched.
  *
+ * The gate is pause-only, not a permanent disable: `s_wake.running` is never
+ * cleared, the wake task keeps polling, and `app_core_wake()` (POST /wake)
+ * clears the avatar's sleeping flag so detection resumes immediately after
+ * the next frame. A sleep session therefore only suppresses detection for
+ * its duration — it does not leave the wake word dead until reboot.
+ *
  * A detection fires the same operator path a `POST /listen` uses
  * (app_core_listen(POST_WAKE_CAPTURE_MS)), so wake word and manual listen
  * converge on one capture + sidecar pipeline.
@@ -111,8 +117,10 @@ static void on_frame(const int16_t *samples, size_t count, void *ctx)
     if (w == NULL || !w->running) return;
 
     /* Gate: skip detection while our own clip plays (plus the tail the mic
-     * still picks up) and while sleeping. The ring is flushed and the
-     * framer resets, so pre/post-gate audio is never stitched. */
+     * still picks up) and while sleeping. Pause-only — see the file-top
+     * comment; `running` stays true so `/wake` resumes detection. The ring
+     * is flushed and the framer resets, so pre/post-gate audio is never
+     * stitched. */
     if (app_audio_tx_gate_active() || app_avatar_is_sleeping()) {
         w->gated++;
         taskENTER_CRITICAL(&s_ring_lock);

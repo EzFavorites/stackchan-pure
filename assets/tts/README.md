@@ -19,9 +19,9 @@ assets/
 
 ## Format
 
-Raw 16 kHz / 16-bit signed / mono / little-endian PCM. No header (no WAV, no Opus).
+Raw 24 kHz / 16-bit signed / mono / little-endian PCM. No header (no WAV, no Opus).
 
-Matches the firmware audio task's I²S configuration so the `BakedBackend` can `include_bytes!` directly into a `&'static [i16]` and push samples without runtime decode. Trade-off: ~32 KB/s — fine for short phrases (a 2-second phrase is 64 KB; the v1 catalog is well under 1 MB).
+Matches the firmware audio task's I²S configuration (`BSP_AUDIO_SAMPLE_RATE_HZ = 24000`) so the `BakedBackend` can `include_bytes!` directly into a `&'static [i16]` and push samples without runtime decode. Trade-off: ~48 KB/s — fine for short phrases (a 2-second phrase is 96 KB; the v1 catalog is well under 1 MB).
 
 ## Workflow
 
