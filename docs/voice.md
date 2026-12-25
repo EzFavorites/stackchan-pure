@@ -295,6 +295,15 @@ above — the wake-word detector fires the same
 The cooldown after a fire is 5 seconds (capture + 1 s padding), so
 back-to-back triggers within that window are suppressed silently.
 
+### Sleep and the wake word
+
+Sleep (`POST /sleep`) pauses wake-word detection for the duration of the
+sleep session: the frame listener flushes the mic ring and resets the
+framer while `avatar.sleeping` is true, but the wake task keeps polling and
+`running` is never cleared. `POST /wake` clears the sleeping flag and
+detection resumes on the next 20 ms mic frame — sleep is **not** a
+permanent disable and needs no reboot.
+
 ## Troubleshooting
 
 | Symptom | First thing to check |
