@@ -816,6 +816,12 @@ void app_head_set_enabled(bool enabled)
         return;
     }
     xSemaphoreTake(s_lock, portMAX_DELAY);
+    if (s_enabled == enabled) {
+        /* Idempotent call: release the lock or the head task + boot main
+         * task deadlock when app_core_init re-applies the same switch. */
+        xSemaphoreGive(s_lock);
+        return;
+    }
     if (s_enabled != enabled) {
         s_enabled = enabled;
         if (!enabled) {
