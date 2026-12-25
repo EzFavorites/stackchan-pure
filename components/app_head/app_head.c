@@ -191,9 +191,19 @@ static void head_task(void *arg)
                 }
             }
             /* Cut the rail once. Idempotent; if the bus was never up
-             * (off at boot) this is the only physical shutdown. */
+             * (off at boot) this is the only physical shutdown. Do NOT
+             * hold s_lock across the 200 ms rail settle: camera/http/
+             * avatar callers of app_head_* must not be blocked that long.
+             * If the switch flipped back on while the rail dropped, the
+             * enabled branch re-raises next tick. */
             if (!s_rail_off) {
+                xSemaphoreGive(s_lock);
                 esp_err_t pe = bsp_py32_set_servo_power(false);
+                xSemaphoreTake(s_lock, portMAX_DELAY);
+                if (s_enabled) {
+                    xSemaphoreGive(s_lock);
+                    continue;
+                }
                 if (pe == ESP_OK || pe == ESP_ERR_INVALID_STATE) {
                     s_rail_off = true;
                     ESP_LOGI(TAG, "head: servo switch off — power rail cut");
@@ -212,7 +222,18 @@ static void head_task(void *arg)
                                         bsp_servo_is_initialized(),
                                         s_rail_off)) {
             if (s_rail_off) {
+                /* Raise the rail OUTSIDE s_lock: the settle is ~200 ms and
+                 * must not block camera/http/avatar callers of
+                 * app_head_set_* behind the head lock. Re-check the switch
+                 * after re-taking the lock (it may have flipped back off
+                 * while the rail was settling). */
+                xSemaphoreGive(s_lock);
                 esp_err_t pe = bsp_py32_set_servo_power(true);
+                xSemaphoreTake(s_lock, portMAX_DELAY);
+                if (!s_enabled) {
+                    xSemaphoreGive(s_lock);
+                    continue;
+                }
                 if (pe != ESP_OK) {
                     ESP_LOGW(TAG, "head: servo power on failed: %s (retry next tick)",
                              esp_err_to_name(pe));
@@ -801,30 +822,41 @@ void app_head_set_enabled(bool enabled)
             s_hold_active = false;
             s_dance_active = false;
             s_last_sent_valid = false;
-            /* Drop torque if the bus is up, then cut the rail so the
-             * servos cannot hold/hum. The head task will also do this if
-             * it sees the switch off, but do it here too for a prompt cut
-             * (and so the /hardware/status reflects it). */
+            /* Drop torque if the bus is up so the servos cannot hold
+             * (bounded UART timeouts, cheap under s_lock). The rail cut
+             * below is the slow path: ~200 ms settle, so it runs OUTSIDE
+             * s_lock — camera/http/avatar callers of app_head_* must not
+             * be blocked that long. */
             if (bsp_servo_is_initialized() && !s_disabled_torque_dropped) {
                 (void)bsp_servo_set_torque(false);
                 s_disabled_torque_dropped = true;
                 s_torque_off = true;
             }
-            if (!s_rail_off) {
-                esp_err_t pe = bsp_py32_set_servo_power(false);
-                if (pe == ESP_OK || pe == ESP_ERR_INVALID_STATE) {
-                    s_rail_off = true;
-                }
+        }
+        xSemaphoreGive(s_lock);
+        if (!enabled && !s_rail_off) {
+            /* Prompt cut for /hardware/status: drop the rail now (s_lock
+             * already released). If it fails or the switch flips back on
+             * mid-settle, the head task owns the retry on its next tick. */
+            esp_err_t pe = bsp_py32_set_servo_power(false);
+            if (pe == ESP_OK || pe == ESP_ERR_INVALID_STATE) {
+                xSemaphoreTake(s_lock, portMAX_DELAY);
+                s_rail_off = true;
+                xSemaphoreGive(s_lock);
+            } else {
+                ESP_LOGW(TAG, "head: servo power off failed: %s (task retries)",
+                         esp_err_to_name(pe));
             }
-        } else {
+        } else if (enabled) {
+            xSemaphoreTake(s_lock, portMAX_DELAY);
             s_idle_next_ms = 0;
             s_last_cmd_ms = now_ms();
             /* The head task raises the rail + lazy-inits + torque-on when
              * it next runs; nothing to do synchronously here beyond flag
              * clearing (the task owns the power-on ordering). */
+            xSemaphoreGive(s_lock);
         }
     }
-    xSemaphoreGive(s_lock);
 }
 
 bool app_head_enabled(void)
