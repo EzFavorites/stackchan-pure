@@ -60,7 +60,7 @@ bool app_audio_tx_lip_sync(float *envelope);
 
 /// Sidecar listen capture: record `duration_ms` of 16 kHz mono s16 PCM
 /// from the mic RX path (clamped to 30 s; 20 ms frames / 320 samples).
-/// Replaces any capture still in flight.
+/// Returns ESP_ERR_INVALID_STATE if a capture is already in flight.
 esp_err_t app_audio_capture_start(uint32_t duration_ms);
 
 /// Poll the capture window. Returns true when complete and hands the

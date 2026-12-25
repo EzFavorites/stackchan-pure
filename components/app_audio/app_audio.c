@@ -662,7 +662,16 @@ esp_err_t app_audio_capture_start(uint32_t duration_ms)
 
     xSemaphoreTake(s_capture_lock, portMAX_DELAY);
     if (s_capture.buf != NULL) {
-        heap_caps_free(s_capture.buf);
+        /* A capture window is already in flight. Freeing s_capture.buf here
+         * would swap the active buffer out from under the earlier waiter:
+         * its app_audio_capture_poll() would never see its own samples (or
+         * would collect a mix of two windows). Report busy and leave the
+         * running capture untouched; the caller treats non-OK as a failed
+         * capture. */
+        xSemaphoreGive(s_capture_lock);
+        heap_caps_free(buf);
+        ESP_LOGW(TAG, "capture already in progress; request rejected");
+        return ESP_ERR_INVALID_STATE;
     }
     s_capture.buf = buf;
     s_capture.cap = cap;
