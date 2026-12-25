@@ -81,6 +81,17 @@ static struct {
 } s_perf;
 static int64_t s_prev_frame_us;
 
+/* Drag-dead hardening: when the GC0308 DVP stream is persistently broken
+ * (truncated frames -> every DQBUF times out) or no consumer wants frames,
+ * stop the DVP stream so its 20 FPS `RX:` error events + 1 s DQBUF blocks +
+ * shared-I2C load stop dragging the sensor (IMU) task into a watchdog
+ * reset loop. Re-arm when a consumer appears or the backoff expires. */
+#define CAM_STOP_ON_FAIL 2          /* consecutive fetch fails before we stop */
+#define CAM_STOP_BACKOFF_MS 3000u   /* how long to keep a fail-stopped stream off */
+#define CAM_IDLE_POLL_MS 250u       /* poll period while the stream is stopped */
+static uint32_t s_consec_fails;
+static uint32_t s_stream_stopped_until;  /* esp_timer ms; 0 = no backoff pending */
+
 static void save_capture(const uint8_t *data, size_t len)
 {
     if (!bsp_sd_mounted()) {
@@ -183,6 +194,36 @@ static void camera_task(void *arg)
             if (dt > s_perf.int_max) s_perf.int_max = dt;
         }
         s_prev_frame_us = t_frame;
+        /* Drag-dead gating: only run the DVP while a consumer wants frames
+         * (preview blit, follow/tracking, or a pending capture). With no
+         * consumer, stop the stream and poll lightly — a truncated sensor
+         * then can't spam 20 FPS `RX:` errors + 1 s DQBUF blocks + shared
+         * I2C load into the sensor (IMU) task. Re-arm on the next consumer
+         * or after a fail-stopped backoff window. */
+        bool want = (app_avatar_camera_mode() && app_avatar_lcd_enabled())
+                 || app_avatar_camera_follow()
+                 || s_capture_pending;
+        if (!want) {
+            if (bsp_camera_streaming()) {
+                bsp_camera_stop_streaming();
+            }
+            s_consec_fails = 0;
+            vTaskDelay(pdMS_TO_TICKS(CAM_IDLE_POLL_MS));
+            continue;
+        }
+        if (!bsp_camera_streaming()) {
+            uint32_t now = now_ms_cam();
+            if (s_stream_stopped_until != 0 && now < s_stream_stopped_until) {
+                /* still inside a fail-stopped backoff window */
+                vTaskDelay(pdMS_TO_TICKS(CAM_IDLE_POLL_MS));
+                continue;
+            }
+            if (bsp_camera_start_streaming() != ESP_OK) {
+                vTaskDelay(pdMS_TO_TICKS(CAM_IDLE_POLL_MS));
+                continue;
+            }
+            s_consec_fails = 0;
+        }
         t_fetch0 = esp_timer_get_time();
         esp_err_t err = bsp_camera_fetch(&data, &len, &w, &h, &fmt);
         {
@@ -192,14 +233,27 @@ static void camera_task(void *arg)
         }
         if (err != ESP_OK) {
             s_perf.fails++;
-            /* First failure + every 64th: one line each (a DQBUF
-             * timeout already logs per 1 s stall in bsp_camera). */
-            if (s_perf.fails == 1 || (s_perf.fails % 64u) == 0) {
+            s_consec_fails++;
+            if (s_consec_fails >= CAM_STOP_ON_FAIL) {
+                /* Persistent failure: stop the DVP stream for a backoff
+                 * window so the truncated sensor's 20 FPS `RX:` spam +
+                 * DQBUF blocks + I2C contention stop dragging the sensor
+                 * task (IMU) into a watchdog reset loop. */
+                s_consec_fails = 0;
+                s_stream_stopped_until = now_ms_cam() + CAM_STOP_BACKOFF_MS;
+                if (bsp_camera_streaming()) {
+                    bsp_camera_stop_streaming();
+                }
+                HW_LOGW("camera", "fetch fail x%u -> stop DVP %lu ms",
+                        (unsigned)CAM_STOP_ON_FAIL,
+                        (unsigned long)CAM_STOP_BACKOFF_MS);
+            } else if (s_perf.fails == 1 || (s_perf.fails % 64u) == 0) {
                 HW_LOGW("camera", "fetch fail #%u", (unsigned)s_perf.fails);
             }
-            vTaskDelay(pdMS_TO_TICKS(50));
+            vTaskDelay(pdMS_TO_TICKS(CAM_IDLE_POLL_MS));
             continue;
         }
+        s_consec_fails = 0;
         if (s_capture_pending) {
             s_capture_pending = false;
             if (len >= CAMERA_FRAME_BYTES) {

@@ -41,6 +41,7 @@ static int s_fd = -1;
 static void *s_buf[CAM_BUFFER_COUNT];
 static uint32_t s_buf_len[CAM_BUFFER_COUNT];
 static int s_held = -1;
+static bool s_streaming;
 static uint16_t s_width;
 static uint16_t s_height;
 static uint32_t s_pixfmt;
@@ -221,6 +222,7 @@ esp_err_t bsp_camera_init(void)
     }
 
     s_fd = fd;
+    s_streaming = true;
     ESP_LOGI(TAG, "GC0308 DVP streaming %ux%u pixfmt=0x%08x (%u buffers)",
              (unsigned)s_width, (unsigned)s_height, (unsigned)s_pixfmt,
              (unsigned)req.count);
@@ -231,6 +233,10 @@ esp_err_t bsp_camera_fetch(const uint8_t **data, size_t *len,
                            uint16_t *width, uint16_t *height, uint32_t *pixfmt)
 {
     if (s_fd < 0) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    if (!s_streaming) {
+        /* DVP stream stopped (consumer off or backoff): no DQBUF block. */
         return ESP_ERR_INVALID_STATE;
     }
     if (data == NULL || len == NULL) {
@@ -246,8 +252,15 @@ esp_err_t bsp_camera_fetch(const uint8_t **data, size_t *len,
             wait_us = esp_timer_get_time() - wait_us;
             /* One 1 s DQBUF deadline = one empty 2-3 frame pipeline: the
              * frame the sensor was filling was still held by the caller. */
-            HW_LOGW("camera", "DQBUF wait %lus (frames held?)",
-                    (unsigned long)wait_us);
+            /* Rate-limit: a persistently-broken DVP stream otherwise spams
+             * this once per DQBUF block (~1 s) and drags the sensor task. */
+            static int64_t s_last_dqbuf_warn_us;
+            int64_t now_us = esp_timer_get_time();
+            if (now_us - s_last_dqbuf_warn_us >= 2000000) {
+                s_last_dqbuf_warn_us = now_us;
+                HW_LOGW("camera", "DQBUF wait %lus (frames held?)",
+                        (unsigned long)wait_us);
+            }
             return ESP_FAIL;
         }
         if (buf.index >= CAM_BUFFER_COUNT || s_buf[buf.index] == NULL) {
@@ -286,4 +299,64 @@ esp_err_t bsp_camera_release(void)
     buf.index = (uint32_t)s_held;
     s_held = -1;
     return ioctl(s_fd, VIDIOC_QBUF, &buf) == 0 ? ESP_OK : ESP_FAIL;
+}
+
+bool bsp_camera_streaming(void)
+{
+    return s_streaming;
+}
+
+esp_err_t bsp_camera_stop_streaming(void)
+{
+    if (s_fd < 0) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    if (!s_streaming) {
+        return ESP_OK; /* already stopped */
+    }
+    int type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+    if (ioctl(s_fd, VIDIOC_STREAMOFF, &type) != 0) {
+        ESP_LOGW(TAG, "VIDIOC_STREAMOFF failed: errno=%d", errno);
+        return ESP_FAIL;
+    }
+    /* STREAMOFF resets the DVP worker: dvp_stop_capturing + gpio_intr
+     * disable. The 20 FPS `RX:` error events and DQBUF blocks stop until
+     * the stream is re-armed. */
+    s_streaming = false;
+    HW_LOGI("camera", "DVP stream stopped");
+    return ESP_OK;
+}
+
+esp_err_t bsp_camera_start_streaming(void)
+{
+    if (s_fd < 0) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    if (s_streaming) {
+        return ESP_OK; /* already streaming */
+    }
+    int type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+    /* The V4L2 layer reset the buffer queues on STREAMOFF, so re-queue
+     * every non-held buffer before STREAMON (init's own order: QBUF the
+     * whole ring, then STREAMON). */
+    for (int i = 0; i < CAM_BUFFER_COUNT; ++i) {
+        if (i == s_held) {
+            continue; /* caller still owns this one; it QBUFs on release */
+        }
+        struct v4l2_buffer buf;
+        memset(&buf, 0, sizeof(buf));
+        buf.type = type;
+        buf.memory = V4L2_MEMORY_MMAP;
+        buf.index = (uint32_t)i;
+        if (ioctl(s_fd, VIDIOC_QBUF, &buf) != 0) {
+            ESP_LOGW(TAG, "re-QBUF %d failed: errno=%d", i, errno);
+        }
+    }
+    if (ioctl(s_fd, VIDIOC_STREAMON, &type) != 0) {
+        ESP_LOGW(TAG, "re-STREAMON failed: errno=%d", errno);
+        return ESP_FAIL;
+    }
+    s_streaming = true;
+    HW_LOGI("camera", "DVP stream started");
+    return ESP_OK;
 }
