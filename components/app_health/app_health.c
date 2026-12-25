@@ -171,6 +171,7 @@ char *app_health_tasks_json(void)
     static const char *const k_tasks[] = {
         "app_sup", "app_avatar", "app_head", "app_input", "app_ir",
         "app_mdns", "app_time", "chime", "sensors", "audio_play",
+        "audio_rx", "wake_word", "sidecar",
         "reminders", "console", "ota_trial", "httpd", "ws_state",
         "net_watch", "web_guard", "rescue",
     };
