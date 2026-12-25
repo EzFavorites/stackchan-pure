@@ -73,15 +73,32 @@ if [ -n "${ESP_PORT:-}" ]; then
     DEV_ARGS+=(--device "$ESP_PORT:/dev/ttyUSB0")
 fi
 
-# Any invocation that COMPILES firmware needs the managed-driver patch in
-# place first: `build` and `flash` both run a reconfigure, and a reconfigure
-# re-extracts managed_components/ (gitignored) from the .idf_components cache.
-# `idf.py flash` reconfigures internally, so `./build.sh flash` alone would
-# otherwise compile and flash the UNPATCHED driver.
+# Any invocation that compiles firmware or drives a CMake configure needs the
+# managed DVP driver patch in place first: configure/reconfigure re-extracts
+# managed_components/ (gitignored) from the .idf_components cache when the
+# project is not configured yet, so the pristine driver is what gets compiled
+# and flashed unless the patch runs after that configure and before the build.
+#
+# Subcommands that compile or configure (verified against IDF 5.5's
+# tools/idf_py_actions):
+#   - build targets: build/all, app, bootloader, partition-table, efuse-* tables
+#   - flash targets (each builds first): flash, app-flash, bootloader-flash,
+#     partition-table-flash, encrypted-flash, encrypted-app-flash
+#   - targets that depend on `all`: uf2, uf2-app, dfu, dfu-flash, qemu, merge-bin
+#   - size/size-components/size-files (size_target runs run_target('all'))
+#     and menuconfig (build_target -> ensure_build_directory)
+#   - configure commands: reconfigure, set-target, confserver
+# Non-compiling subcommands (clean, fullclean, monitor, gdb, erase-flash, ...)
+# stay on the bare `idf.py` path.
 COMPILES=0
 for a in "$@"; do
     case "$a" in
-        build|flash|all) COMPILES=1 ;;
+        build|all|app|bootloader|partition-table|\
+        efuse-common-table|efuse-custom-table|show-efuse-table|\
+        flash|*-flash|uf2|uf2-app|dfu|dfu-flash|qemu|merge-bin|\
+        size|size-components|size-files|menuconfig|\
+        reconfigure|set-target|confserver)
+            COMPILES=1 ;;
     esac
 done
 
