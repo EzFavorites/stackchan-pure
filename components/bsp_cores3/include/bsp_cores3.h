@@ -230,6 +230,22 @@ esp_err_t bsp_camera_fetch(const uint8_t **data, size_t *len,
 /// Re-queue the buffer returned by `bsp_camera_fetch()`.
 esp_err_t bsp_camera_release(void);
 
+/// True while the DVP stream is running (between STREAMON and STREAMOFF).
+bool bsp_camera_streaming(void);
+
+/// Stop DVP streaming (V4L2 STREAMOFF). Leaves the device fd and the mmapped
+/// buffers open so the stream can be re-armed with `bsp_camera_start_streaming()`.
+/// Use this to silence a persistently-failing DVP stream (truncated frames)
+/// so its 20 FPS error events + I2C/log load stop dragging the sensor task.
+/// Idempotent: a no-op if already stopped.
+esp_err_t bsp_camera_stop_streaming(void);
+
+/// Re-arm the stopped DVP stream: re-queue the free buffers and STREAMON.
+/// A no-op if already streaming. Use after `bsp_camera_stop_streaming()` to
+/// retry capture; re-queue all non-held buffers then STREAMON.
+esp_err_t bsp_camera_start_streaming(void);
+
+
 /* ------------------------------------------------------------------ */
 /* Sensors                                                             */
 /* ------------------------------------------------------------------ */
