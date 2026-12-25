@@ -450,6 +450,14 @@ bool app_avatar_camera_mode(void)
     return v;
 }
 
+void app_avatar_force_redraw(void)
+{
+    if (s_lock == NULL) return;
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    s.lcd_force_redraw = true;
+    xSemaphoreGive(s_lock);
+}
+
 void app_avatar_set_lcd_enabled(bool enabled)
 {
     if (s_lock == NULL) return;

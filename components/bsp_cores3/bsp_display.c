@@ -245,18 +245,27 @@ static uint32_t s_blit_calls, s_blit_timeouts;
  * handling is shared. */
 static esp_err_t blit_spans(const uint16_t *frame, bool be_copy,
                             const uint16_t *x0, const uint16_t *x1,
+                            bsp_display_should_blit_fn should_blit,
                             const char *tag)
 {
     if (s_panel == NULL || s_lock == NULL) {
         return ESP_ERR_INVALID_STATE;
     }
     if (frame == NULL) return ESP_ERR_INVALID_ARG;
-
     bool full = (x0 == NULL || x1 == NULL);
     static uint16_t band[BSP_LCD_WIDTH * BAND_ROWS];
 
     xSemaphoreTake(s_lock, portMAX_DELAY);
+    /* The caller may have decided to push outside the lock; re-check under
+     * it so a stale camera frame cannot overwrite a face the avatar just
+     * rendered after the camera exited preview mode. */
+    if (should_blit != NULL && !should_blit()) {
+        xSemaphoreGive(s_lock);
+        return ESP_ERR_INVALID_STATE;
+    }
+
     drain_tx_done();
+
     bsp_spi_bus_lock();
     bsp_spi_bus_lcd_mode();
     esp_err_t ret = ESP_OK;
@@ -344,17 +353,23 @@ static esp_err_t blit_spans(const uint16_t *frame, bool be_copy,
  * (the avatar canvas): the band loop swaps each pixel to wire order. */
 esp_err_t bsp_display_blit(const uint16_t *frame)
 {
-    return blit_spans(frame, false, NULL, NULL, "sw");
+    return blit_spans(frame, false, NULL, NULL, NULL, "sw");
 }
 
 /* Push one full 320x240 RGB565 frame whose bytes are ALREADY wire
  * (big-endian) order — i.e. the GC0308 RGB565X mmap buffer: memcpy into
  * the band, no per-pixel conversion, no intermediate buffer. `frame_be`
- * must hold BSP_LCD_WIDTH*BSP_LCD_HEIGHT*2 bytes and be 2-byte aligned. */
-esp_err_t bsp_display_blit_be(const uint8_t *frame_be)
+ * must hold BSP_LCD_WIDTH*BSP_LCD_HEIGHT*2 bytes and be 2-byte aligned.
+ * `should_blit` (may be NULL) is re-checked inside the display lock so a
+ * caller whose mode flipped off between its check and the push withdraws
+ * the frame (returns ESP_ERR_INVALID_STATE) instead of overwriting the
+ * display. */
+esp_err_t bsp_display_blit_be(const uint8_t *frame_be,
+                              bsp_display_should_blit_fn should_blit)
 {
     if (frame_be == NULL) return ESP_ERR_INVALID_ARG;
-    return blit_spans((const uint16_t *)(const void *)frame_be, true, NULL, NULL, "be");
+    return blit_spans((const uint16_t *)(const void *)frame_be, true, NULL,
+                      NULL, should_blit, "be");
 }
 
 /* Push only the dirty bands of a 320x240 native-LE RGB565 frame. `x0`/`x1`
@@ -363,5 +378,5 @@ esp_err_t bsp_display_blit_be(const uint8_t *frame_be)
 esp_err_t bsp_display_blit_bands(const uint16_t *frame, const uint16_t *x0,
                                  const uint16_t *x1)
 {
-    return blit_spans(frame, false, x0, x1, "dirty");
+    return blit_spans(frame, false, x0, x1, NULL, "dirty");
 }

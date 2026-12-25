@@ -198,12 +198,21 @@ esp_err_t bsp_display_init(void);
 /// little-endian uint16 pixels) to the panel.
 esp_err_t bsp_display_blit(const uint16_t *frame);
 
+/// Optional re-check consulted inside the display lock before the pixels
+/// are pushed (NULL = unconditional). Lets a caller that decides the blit
+/// outside the lock (e.g. the camera preview, which polls
+/// app_avatar_camera_mode() before fetching a frame) withdraw it when its
+/// own mode flips off in the meantime, instead of overwriting the display
+/// with a stale frame after the owner has handed the LCD back.
+typedef bool (*bsp_display_should_blit_fn)(void);
+
 /// Push one full-frame 320x240 RGB565 buffer whose bytes are already in
 /// panel wire (big-endian) order -- the GC0308 RGB565X mmap frame: copied
 /// into the band buffer as-is (no pixel conversion, no intermediate
 /// buffer). `frame_be` must be 2-byte aligned and at least
 /// BSP_LCD_WIDTH * BSP_LCD_HEIGHT * 2 bytes; valid until return.
-esp_err_t bsp_display_blit_be(const uint8_t *frame_be);
+esp_err_t bsp_display_blit_be(const uint8_t *frame_be,
+                              bsp_display_should_blit_fn should_blit);
 
 /// Push only the dirty bands of a 320x240 RGB565 frame. `x0`/`x1` are
 /// per-band half-open x-spans (`[x0[i], x1[i])`, 30 bands); a band with
