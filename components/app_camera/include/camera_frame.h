@@ -1,5 +1,6 @@
 #pragma once
 
+#include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 
@@ -19,6 +20,21 @@ extern "C" {
  * that bsp_display_blit() expects (same layout the face renderer writes).
  * Pure-C, host-testable. */
 void camera_frame_be_to_native(const uint8_t *src, uint16_t *dst, size_t pixels);
+
+/* Luminance summary of a packed RGB565 big-endian frame (GC0308 DVP output).
+ * Used to split a dark/grey-preview defect (low min/max, tight spread) from a
+ * blit/luma bug (normal spread). Pure-C, host-testable. */
+typedef struct {
+    bool valid;       /* false when src was NULL or pixels == 0 */
+    size_t pixels;    /* pixels scanned */
+    uint32_t lum_sum; /* sum of per-pixel luma (0-255 each) */
+    uint32_t lum_min; /* minimum luma 0-255 */
+    uint32_t lum_max; /* maximum luma 0-255 */
+} camera_frame_stats_t;
+
+/* Scan `pixels` pixels and accumulate per-pixel luma (BT.601 weights). */
+void camera_frame_stats(const uint8_t *src, size_t pixels,
+                        camera_frame_stats_t *out);
 
 #ifdef __cplusplus
 }
