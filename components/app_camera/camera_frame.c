@@ -12,25 +12,15 @@ void camera_frame_be_to_native(const uint8_t *src, uint16_t *dst, size_t pixels)
     }
 }
 
-camera_frame_verdict_t camera_frame_classify(bool done, bool error,
-                                             size_t bytesused,
+camera_frame_verdict_t camera_frame_classify(esp_err_t fetch_err, size_t len,
                                              size_t frame_bytes)
 {
-    /* ERROR/DONE flags dominate: a done==false buffer is still being
-     * filled, and an error flag marks DMA transfer failure. */
-    if (!done || error) {
-        return CAMERA_FRAME_ERROR;
+    /* On a failed fetch nothing is held and `len` is stale: the error code
+     * decides, matching bsp_camera_fetch's ESP_FAIL / INVALID_STATE paths. */
+    if (fetch_err != ESP_OK) {
+        return CAMERA_FRAME_FETCH_ERROR;
     }
-    if (bytesused == 0) {
-        return CAMERA_FRAME_EMPTY;
-    }
-    if (bytesused < frame_bytes) {
-        return CAMERA_FRAME_TRUNCATED;
-    }
-    if (bytesused > frame_bytes) {
-        return CAMERA_FRAME_OVERSIZED;
-    }
-    return CAMERA_FRAME_GOOD;
+    return (len < frame_bytes) ? CAMERA_FRAME_TRUNCATED : CAMERA_FRAME_GOOD;
 }
 
 void camera_frame_stats(const uint8_t *src, size_t pixels,

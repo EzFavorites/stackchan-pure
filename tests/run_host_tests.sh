@@ -68,6 +68,7 @@ echo "== blufi protocol =="
 echo "== camera_frame =="
 "$CC" -std=c11 -O2 -Wall -Wextra \
     -I"$FIRMWARE_DIR/components/app_camera/include" \
+    -I"$TESTS_DIR/host_stubs" \
     "$TESTS_DIR/test_camera_frame.c" \
     "$FIRMWARE_DIR/components/app_camera/camera_frame.c" \
     -o "$OUT_DIR/test_camera_frame"
