@@ -11,10 +11,12 @@ title: HTTP control plane
 A LAN-scoped HTTP/1.1 server runs on port 80 once Wi-Fi connects.
 It exposes a small, fixed set of routes for live state, manual
 override, persistent config, and an embedded operator dashboard.
-Write routes (`PUT`, `POST`) are gated on a configurable bearer
-token — empty token (default) leaves the LAN open, matching the
-offline-first stance for Wi-Fi. See [Auth](#auth) for how to enable
-it; [security](#security) covers what's still out of scope.
+Most write routes (`PUT`, `POST`) are token-free on the LAN: the
+empty default token leaves them open, matching the offline-first
+stance for Wi-Fi. Only the four sensitive routes require a
+configured non-empty bearer token: `POST /restart`,
+`POST /factory-reset`, `POST /firmware/update`, and
+`GET /settings/backup` (unredacted config). See [Auth](#auth).
 
 The wire-format implementation is hand-rolled in
 [`crates/stackchan-firmware/src/net/http.rs`](https://github.com/andymai/stackchan-kai/tree/main/crates/stackchan-firmware/src/net/http.rs)
@@ -26,11 +28,11 @@ beats pulling a full HTTP framework into the firmware target.
 | Method | Path             | Description                                         |
 |--------|------------------|-----------------------------------------------------|
 | GET    | `/`              | Operator dashboard (HTML + JS, embedded in firmware) |
-| GET    | `/health`        | Uptime, firmware version, free heap, running OTA slot (`ota_slot`) and whether it's still on trial (`ota_image`) |
-| GET    | `/state`         | Snapshot JSON: emotion, head pose, battery, Wi-Fi, audio, last sidecar reply |
+| GET    | `/health`        | Uptime, version, free heap, `internal_free_bytes`, `internal_min_free_bytes`, OTA slot + trial state, display blit stats |
+| GET    | `/state`         | Snapshot JSON: emotion, mood, face geometry, head pose, head actual, battery, Wi-Fi, audio, camera mode, last sidecar reply |
 | GET    | `/sensors`       | Live IMU / ambient / audio-RMS / body-touch sample   |
 | GET    | `/sensor-history` | Rolling 60-second window of one-per-second sensor snapshots, oldest first |
-| GET    | `/hardware/status` | Boot-time servo-power-rail health (servo-power only, not a full hardware rollup) |
+| GET    | `/hardware/status` | Servo-power-rail health: `servo_power.enabled` is the master servo switch (`servo_enabled`), `settled` = post-enable settle done |
 | GET    | `/camera/snapshot` | Most recent `/sd/CAPTURE.565` frame as raw QVGA RGB565 BE |
 | GET    | `/state/stream`  | Server-Sent Events stream of state changes          |
 | GET    | `/state/ws`      | WebSocket stream of state changes (RFC 6455)        |
@@ -42,6 +44,8 @@ beats pulling a full HTTP framework into the firmware target.
 | POST   | `/boot/mode`     | Request next boot mode: `{"mode":"recovery"\|"normal"}`; pair with `POST /restart` |
 | POST   | `/emotion`       | Set affect with hold timer                          |
 | POST   | `/look-at`       | Aim head + eyes with hold timer                     |
+| POST   | `/look-at-point` | Aim at a 3D screen point with hold timer            |
+| POST   | `/face-target`   | Aim at the camera-tracker face target               |
 | POST   | `/reset`         | Clear active emotion / look-at hold                 |
 | POST   | `/speak`         | Play a baked phrase / chirp through the speaker      |
 | POST   | `/listen`        | Open a 3-second listen window — Ear decorator + ack chirp |
@@ -57,14 +61,25 @@ beats pulling a full HTTP framework into the firmware target.
 | POST   | `/mute`          | Mute / un-mute output stage; persisted to SD         |
 | GET    | `/audio/metrics` | Firmware diagnostic: samples_written, codec_write_failures, cancel_count, queue_depth_peak, last_play_ms, probe_tone_plays (not consumed by the web UI) |
 | POST   | `/toast`         | Push a short toast band (warn / error); 3-second TTL |
+| POST   | `/sleep`         | Enter operator sleep (head limp)                     |
+| POST   | `/wake`          | Leave operator sleep                                  |
 | GET    | `/settings`      | Persisted config (PSK + token redacted)             |
 | PUT    | `/settings`      | Replace persisted config; atomic SD writeback        |
-| POST   | `/firmware/update` | Signed OTA image; flashes the idle slot and reboots |
+| GET    | `/settings/backup` | Unredacted config (PSK + token cleartext) — **always-auth** |
+| POST   | `/restart`       | Reboot the device — **always-auth**                  |
+| POST   | `/factory-reset` | Delete config / bonds / captures and reboot — **always-auth** |
+| POST   | `/firmware/update` | Signed OTA image; flashes the idle slot and reboots — **always-auth** |
 
-Write routes (`PUT`, all `POST`) require `Authorization: Bearer <token>`
-when `auth.token` is configured. Reads are always unauthenticated.
-`POST /firmware/update` is stricter: it needs a token even when
-`auth.token` is empty, and answers `401` until one is configured.
+**Auth policy** (matches `web_authorize` in `app_web_http.c`): the
+everyday interaction routes (`PUT /settings`, `POST /emotion`,
+`/look-at`, `/speak`, `/volume`, `/behavior`, `/dance`, …) need **no
+token** and stay open on the LAN even when `auth.token` is configured —
+a token must not turn every playback or animation button into a `401`
+prompt. Only the four sensitive routes are **always-auth**: they
+require a configured non-empty token and a matching `Authorization:
+Bearer <token>`, and answer `401` when no token is configured or the
+header is missing / wrong. `POST /boot/mode` is token-free (it only
+requests a mode; it does not reboot).
 
 ## Boot reliability & Recovery mode
 
@@ -98,13 +113,24 @@ The firmware keeps the device reachable after a crash instead of halting:
 
 ```
 $ curl http://stackchan.local/state
-{"emotion":"Neutral","head_pose":{"pan_deg":0.00,"tilt_deg":0.00},
+{"emotion":"Neutral","mood":"neutral","face_geometry":"default",
+ "decorator":null,
+ "head_pose":{"pan_deg":0.00,"tilt_deg":0.00},
  "head_actual":{"pan_deg":0.10,"tilt_deg":-0.20},
  "battery":{"percent":78,"voltage_mv":3920},
  "wifi":{"connected":true,"ip":"192.168.1.42"},
  "audio":{"volume_pct":50,"muted":false},
+ "camera_mode":false,
  "last_reply":{"ok":true,"seq":3,"text":"Sure! Let me check."}}
 ```
+
+`head_actual` is the last encoder-measured pose from the 1 Hz
+supervision poll (`null` until the first successful feedback read);
+`head_pose` is the commanded pose. `battery.voltage_mv` is the sensor
+hub's live supply voltage in millivolts, `null` when no reading is
+available; `battery.percent` is the quantised percentage, `null` when
+the ADC has not produced one yet. `camera_mode` mirrors the camera
+preview mode (`app_avatar_camera_mode`).
 
 `last_reply` is the outcome of the most recent agent-sidecar
 listen round-trip (`null` before the first one): `ok` is `false`
@@ -156,12 +182,14 @@ masking are out of scope for this v1.
 
 ## Hardware status
 
-`GET /hardware/status` reports the outcome of the boot-time
-servo-power-rail enable. The firmware drives a PY32 co-processor pin
-HIGH to gate the servo rail MOSFET; if that I²C write fails (retried a
-few times at boot), the head is left unpowered while the rest of the
-device boots normally. Reach for this route when a head won't move —
-it distinguishes "rail never came up" from "servos present but stuck".
+`GET /hardware/status` reports the servo power rail and the master
+servo switch. The firmware drives a PY32 co-processor pin to gate the
+servo rail MOSFET: the BSP drives it LOW at init and the upper layer
+decides — `true` when the master switch (`behavior.servo_enabled`) is on,
+`false` when it is off or settings were unreadable at boot (the servo
+fail-safe cuts the rail). Reach for this route when a head won't move —
+it distinguishes "switch off / rail never came up" from "servos present
+but stuck".
 
 ```
 $ curl http://stackchan.local/hardware/status
@@ -170,16 +198,17 @@ $ curl http://stackchan.local/hardware/status
 
 | Field         | Type | Notes                                                        |
 |---------------|------|--------------------------------------------------------------|
-| `enabled`     | bool | Whether the rail-enable write ultimately succeeded.          |
-| `attempts`    | u8   | Enable attempts made (`0` before boot reaches the step).     |
+| `enabled`     | bool | Master servo switch state: rail currently raised (`true`) or cut (`false`). |
+| `attempts`    | u8   | Enable attempts made (`0` before the rail was raised).       |
 | `settled`     | bool | Whether the post-enable settle delay completed.              |
 
-`enabled:false` means the PY32 write never succeeded — `ping_servo`
-times out at boot and commanded poses produce no motion. A boot-time
-failure is also recorded to the event ring (`GET /events`, `warn`
-kind), but that ring is volatile and drains on reset, so the status
-here is the durable-until-reset read-out. Scope is servo-power only,
-not a full PMU / SD / sensor rollup.
+`enabled:false` means the rail is cut — the servo UART is either never
+initialised (switch off at boot) or left un-energised, and commanded
+poses produce no motion. A boot-time rail failure is also recorded to
+the event ring (`GET /events`, `warn` kind), but that ring is volatile
+and drains on reset, so the status here is the durable-until-reset
+read-out. Scope is servo-power only, not a full PMU / SD / sensor
+rollup.
 
 ## Manual control
 
@@ -559,12 +588,14 @@ build. `just ota-image` refuses to run when it doesn't match the key.
 | Code | Where it shows up                                                  |
 |------|---------------------------------------------------------------------|
 | 200  | GET responses, dashboard, successful PUT                            |
-| 204  | POST `/emotion` / `/look-at` / `/reset` / `/volume` / `/mute` on success |
-| 400  | Malformed JSON, missing required fields, unknown field, invalid emotion / phrase / locale, `volume.level > 100`, validation failure on PUT `/settings` |
-| 401  | Write route called without a valid bearer token (when auth is enabled) |
+| 202  | POST `/restart` / `/factory-reset` / `/camera/capture` accepted (async reboot / SD write) |
+| 204  | POST `/emotion` / `/look-at` / `/reset` / `/volume` / `/mute` / `/crash/clear` on success |
+| 400  | Malformed JSON, missing required fields, unknown field, invalid emotion / phrase / locale, `volume.level > 100`, validation failure on PUT `/settings`, truncated OTA body |
+| 401  | **Always-auth route** (`/restart`, `/factory-reset`, `/firmware/update`, `/settings/backup`) called with no configured token, a missing / non-Bearer `Authorization` header, or a wrong token |
 | 403  | POST `/firmware/update` signature mismatch                          |
 | 404  | Path not in the matcher                                             |
 | 405  | Method not allowed                                                  |
+| 408  | POST `/firmware/update` upload stalled past the 120 s wall-clock cap |
 | 409  | POST `/firmware/update` while another update is in flight           |
 | 413  | Request body exceeds `MAX_BODY_BYTES` (1024), or the OTA cap on POST `/firmware/update` |
 | 431  | Headers exceed `REQUEST_BUF_BYTES` before `\r\n\r\n` is reached     |
@@ -597,24 +628,37 @@ SD is intentional: the dashboard works on a card-less device.
 
 ## Auth
 
-Write routes (`PUT`, all `POST`) accept an optional bearer token.
-Token is stored in `auth.token` of the persisted config and read
-once at boot into a snapshot the HTTP handler consults on every
-write request. Empty token (default) disables the gate; non-empty
-token requires `Authorization: Bearer <token>` and returns `401` on
-mismatch.
+Only the four sensitive routes are **always-auth**: `POST /restart`,
+`POST /factory-reset`, `POST /firmware/update`, and
+`GET /settings/backup` (unredacted config). They require a configured
+non-empty `auth.token` and a matching `Authorization: Bearer <token>`;
+missing header, wrong token, or no configured token all answer `401`.
+Every other route — all GET reads, `PUT /settings`, `POST /emotion`,
+`/look-at`, `/speak`, `/volume`, `/behavior`, `/dance`, `/boot/mode`,
+… — is **token-free** on the LAN, both with and without a configured
+token: a token must not turn every playback or animation button into a
+`401` prompt. `POST /boot/mode` only requests a mode and does not
+reboot, so it stays open; pair it with the gated `POST /restart`.
 
-Compare is constant-time across the byte length so a co-located
-attacker can't leak the token byte by byte through timing — though
-on a LAN, network jitter dominates any sub-microsecond difference.
+The token is stored in `auth.token` of the persisted config and read
+on demand into a snapshot the HTTP handler consults on each request.
+Empty token (default) leaves the everyday routes open and keeps the
+four sensitive routes gated (`401`). Compare is constant-time across
+the byte length so a co-located attacker can't leak the token byte by
+byte through timing — though on a LAN, network jitter dominates any
+sub-microsecond difference.
 
 ```
-$ curl -X POST http://stackchan.local/emotion
+$ curl -X POST http://stackchan.local/restart
 HTTP/1.1 401 Unauthorized
 unauthorized
 
+$ curl -X POST http://stackchan.local/restart \
+       -H 'Authorization: Bearer s3cret'
+HTTP/1.1 202 Accepted
+rebooting
+
 $ curl -X POST http://stackchan.local/emotion \
-       -H 'Authorization: Bearer s3cret' \
        -H 'Content-Type: application/json' \
        -d '{"emotion":"happy"}'
 HTTP/1.1 204 No Content
@@ -631,10 +675,10 @@ $ # reboot the device — Wi-Fi keeps the boot config until restart
 ```
 
 The dashboard at `GET /` reads the configured token from
-`localStorage` and prompts the operator on its first `401`. The
-typed value is persisted to the device on `PUT /settings` *and* to
-`localStorage`, so a freshly configured browser keeps writing
-without re-prompting until the device reboots.
+`localStorage` and prompts the operator on its first `401` from an
+always-auth route. The typed value is persisted to the device on
+`PUT /settings` *and* to `localStorage`, so a freshly configured
+browser keeps writing without re-prompting until the device reboots.
 
 ## Security
 
@@ -642,7 +686,9 @@ What's covered:
 
 - LAN scope (port 80 binds to `0.0.0.0`; reachable inside the
   network the device joined).
-- Bearer-token gate on writes.
+- Bearer-token gate on the four always-auth routes (`/restart`,
+  `/factory-reset`, `/firmware/update`, `/settings/backup`); the
+  everyday interaction routes are intentionally token-free on the LAN.
 - PSK and auth-token redaction on `GET /settings`.
 - Atomic SD writeback for `PUT /settings`.
 
