@@ -1,5 +1,7 @@
 #include "app_sidecar.h"
 
+#include "audio_resample.h"
+
 #include "app_audio.h"
 #include "app_avatar.h"
 #include "app_health.h"
@@ -374,13 +376,24 @@ static void dispatch_audio(const sidecar_endpoint_t *ep, const char *audio_url,
         goto out;
     }
     {
-        int16_t *samples = (int16_t *)sidecar_alloc(body_len);
-        if (samples == NULL) goto out;
-        memcpy(samples, body, body_len);
+        /* The agent serves 16 kHz s16 PCM (Accept above), but the BSP TX
+         * codec runs at 24 kHz. Resample 3:2 before enqueueing playback so
+         * TTS replies play at the correct pitch/speed instead of 1.5x fast
+         * and a minor third high. */
+        int16_t *samples16 = (int16_t *)body;
         size_t sample_count = body_len / 2;
-        ESP_LOGI(TAG, "audio fetch %u samples, enqueue playback",
-                 (unsigned)sample_count);
-        app_audio_play_pcm_owned(samples, sample_count);
+        size_t out_count = audio_resample_16k_to_24k_count(sample_count);
+        int16_t *samples24 = (int16_t *)sidecar_alloc(out_count * sizeof(int16_t));
+        if (samples24 == NULL) goto out;
+        size_t written = audio_resample_16k_to_24k(samples16, sample_count,
+                                                   samples24, out_count);
+        if (written == 0) {
+            heap_caps_free(samples24);
+            goto out;
+        }
+        ESP_LOGI(TAG, "audio fetch %u samples @16k -> %u @24k, enqueue playback",
+                 (unsigned)sample_count, (unsigned)written);
+        app_audio_play_pcm_owned(samples24, written);
     }
 out:
     if (body != NULL) heap_caps_free(body);
