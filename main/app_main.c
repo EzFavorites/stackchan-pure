@@ -223,27 +223,41 @@ void app_main(void)
      * planner anchor ~18° off on this unit (single big correction sweep). */
     {
         app_settings_t *hcfg = (app_settings_t *)malloc(sizeof(app_settings_t));
-        if (hcfg != NULL) {
-            if (app_settings_get(hcfg) == ESP_OK) {
-                bsp_servo_set_trims(hcfg->pan_trim_deg, hcfg->tilt_trim_deg);
-                /* Master servo switch must be known before app_head_init():
-                 * when off, init skips bsp_servo_init() entirely (no UART
-                 * driver, no torque/pose frames on the wire). */
-                app_head_set_enabled(hcfg->servo_enabled);
-                /* Decide the servo power rail from the persisted switch,
-                 * AFTER settings but BEFORE app_head_init(). When disabled
-                 * the rail stays/ is cut so the servos cannot hold or hum;
-                 * when enabled it is raised and settles before the bus is
-                 * initialised. bsp_py32_init() already left it off. */
-                esp_err_t perr = bsp_py32_set_servo_power(hcfg->servo_enabled);
-                if (perr != ESP_OK && !hcfg->servo_enabled) {
-                    /* Best-effort: an off-rail write failure must not stop
-                     * boot, but log it for the device audit. */
-                    ESP_LOGW(TAG, "servo power off failed: %s", esp_err_to_name(perr));
-                }
+        bool cfg_ok = hcfg != NULL && app_settings_get(hcfg) == ESP_OK;
+        if (!cfg_ok) {
+            /* Fail-safe (settings unreadable: SD missing / init failed):
+             * never keep the head's default-on master switch or raise the
+             * servo rail without a confirmed persisted switch. Leave the
+             * servo bus off (BSP default rail LOW, no UART driver) and log
+             * it so the audit trail explains a silent head. The user can
+             * re-enable via the web UI once the control plane is up. */
+            app_head_set_enabled(false);
+            esp_err_t perr = bsp_py32_set_servo_power(false);
+            if (perr != ESP_OK && perr != ESP_ERR_INVALID_STATE) {
+                ESP_LOGW(TAG, "servo power off failed: %s", esp_err_to_name(perr));
             }
-            free(hcfg);
+            ESP_LOGW(TAG, "settings unreadable at boot: servo fail-safe OFF (rail down)");
+            app_health_record(APP_EVENT_WARN,
+                              "boot: settings unreadable — servo fail-safe off");
+        } else {
+            bsp_servo_set_trims(hcfg->pan_trim_deg, hcfg->tilt_trim_deg);
+            /* Master servo switch must be known before app_head_init():
+             * when off, init skips bsp_servo_init() entirely (no UART
+             * driver, no torque/pose frames on the wire). */
+            app_head_set_enabled(hcfg->servo_enabled);
+            /* Decide the servo power rail from the persisted switch,
+             * AFTER settings but BEFORE app_head_init(). When disabled
+             * the rail stays/ is cut so the servos cannot hold or hum;
+             * when enabled it is raised and settles before the bus is
+             * initialised. bsp_py32_init() already left it off. */
+            esp_err_t perr = bsp_py32_set_servo_power(hcfg->servo_enabled);
+            if (perr != ESP_OK && !hcfg->servo_enabled) {
+                /* Best-effort: an off-rail write failure must not stop
+                 * boot, but log it for the device audit. */
+                ESP_LOGW(TAG, "servo power off failed: %s", esp_err_to_name(perr));
+            }
         }
+        if (hcfg != NULL) free(hcfg);
     }
 
     /* P3b: persist the panic snapshot drained from the RTC latch to
