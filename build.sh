@@ -121,7 +121,7 @@ docker_run() {
 # config. Options that exist in sdkconfig.defaults but not in sdkconfig (e.g.
 # target-specific) are reported as a warning only; a genuine value mismatch is
 # fatal.
-if [ "$COMPILES" = 1 ] && [ -f "$PROJECT_DIR/sdkconfig" ]; then
+if [ "$COMPILES" = 1 ] && [ -f "$PROJECT_DIR/sdkconfig" ] && [ -f "$PROJECT_DIR/sdkconfig.defaults" ]; then
     awk '
         # Canonical value per key: "KEY=VALUE" for a set option, "KEY=off"
         # for a not-set option. `KEY=n` and `# KEY is not set` are the same
@@ -142,8 +142,10 @@ if [ "$COMPILES" = 1 ] && [ -f "$PROJECT_DIR/sdkconfig" ]; then
             c = canon($0)
             if (c == "") next
             k = c; sub(/=.*/, "", k)
-            if (NR == FNR) want[k] = c
-            else            have[k] = c
+            # Compare by filename, not NR==FNR: an empty defaults file would
+            # otherwise make every sdkconfig line look like a defaults line.
+            if (FILENAME == ARGV[1]) want[k] = c
+            else                      have[k] = c
         }
         END {
             for (k in want) {
