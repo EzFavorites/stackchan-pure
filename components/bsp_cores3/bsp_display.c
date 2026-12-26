@@ -22,17 +22,14 @@
  * wire; bsp_display_blit_be's: BE bytes in, unchanged on the wire. */
 
 /* Band geometry + the async-transfer wait budget. 240/8 = 30 bands; the
- * counting semaphore holds that many outstanding completions at worst. */
+ * counting semaphore holds that many outstanding completions at worst.
+ * No explicit yield inside the blit loop: the sensors task is p5 and the
+ * avatar task p4 on the same core, so FreeRTOS preemption already gives the
+ * IMU hub its 10 ms beat mid-frame, and a vTaskDelay there would hold the
+ * SPI bus lock across the sleep. */
 enum {
     BAND_ROWS = BSP_BAND_ROWS, BAND_COUNT_MAX = BSP_BAND_COUNT_MAX,
     BLIT_TX_TIMEOUT_MS = 200,
-    /* Give the low-priority sensor hub a scheduling point during a long
-     * full-frame blit. The original Rust build yields after each
-     * BLIT_YIELD_BUDGET_US of copy+submit work; without it the avatar task
-     * (p4) burns all 30 bands back-to-back (~30 ms) and the sensors task
-     * (p2) misses its 10 ms IMU beat -> watchdog imu stale. Matches
-     * crates/stackchan-firmware/src/main.rs BLIT_YIELD_BUDGET_US. */
-    BLIT_YIELD_BUDGET_US = 4000,
 };
 
 /*
@@ -276,7 +273,6 @@ static esp_err_t blit_spans(const uint16_t *frame, bool be_copy,
     bsp_spi_bus_lock();
     bsp_spi_bus_lcd_mode();
     esp_err_t ret = ESP_OK;
-    int64_t yield_budget = 0;
     for (int bi = 0; bi < BAND_COUNT_MAX; ++bi) {
         int y0 = bi * BAND_ROWS;
         int rows = BSP_LCD_HEIGHT - y0 < BAND_ROWS ? BSP_LCD_HEIGHT - y0 : BAND_ROWS;
@@ -328,11 +324,6 @@ static esp_err_t blit_spans(const uint16_t *frame, bool be_copy,
         s_blit_dma_sum += dma_us;
         if (copy_us > s_blit_copy_max) s_blit_copy_max = copy_us;
         if (dma_us > s_blit_dma_max) s_blit_dma_max = dma_us;
-        yield_budget += copy_us + dma_us;
-        if (yield_budget >= BLIT_YIELD_BUDGET_US) {
-            yield_budget = 0;
-            vTaskDelay(pdMS_TO_TICKS(1));
-        }
     }
     bsp_spi_bus_unlock();
     xSemaphoreGive(s_lock);

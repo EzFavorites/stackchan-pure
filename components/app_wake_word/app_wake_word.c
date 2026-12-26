@@ -81,12 +81,14 @@
 #define WAKE_POLL_MS 10u
 
 /* VAD threshold (linear RMS, 0..1) on the same mic stream detect() consumes.
- * wn9 detect() costs ~25 ms per 512-sample chunk; run every 32 ms it burns
- * ~79 % of one core even in silence and starves IDLE at boot. app_audio_mic_rms()
- * is the most-recent 528-sample block RMS (~33 ms, refreshed by the audio RX
- * task), not a sliding window. Measured room noise floor is ~0.001, so 0.005
- * keeps a 5x noise margin while still catching soft speech onset. A 1-chunk
- * lag drops only a run of >=2 silent chunks, so a word's onset is never lost. */
+ * wn9 detect() costs ~12 ms per 512-sample chunk at 240 MHz (the 25.3 ms
+ * figure was integer-ms quantization of a true ~18.5 ms at 160 MHz; raising
+ * the CPU to 240 MHz brings it in line with stackchan-kai). Run every 32 ms
+ * it burns ~38 % of one core in silence. app_audio_mic_rms() is the most
+ * recent 528-sample block RMS (~33 ms, refreshed by the audio RX task), not
+ * a sliding window. Measured room noise floor is ~0.001, so 0.005 keeps a
+ * 5x noise margin while still catching soft speech onset. A 1-chunk lag drops
+ * only a run of >=2 silent chunks, so a word's onset is never lost. */
 #define WAKE_VAD_RMS_MIN 0.005f
 
 /* Default model when behavior.wake_word_model is empty. */
@@ -161,12 +163,13 @@ static void on_chunk(int16_t *chunk, void *ctx)
         return;
     }
     /* VAD gate: skip detect() on sustained silence. wn9 detect() costs
-     * ~25 ms per 512-sample chunk; running it 31.25x/s in silence burns
-     * ~79 % of one core and starves IDLE at boot. RMS is the latest 528-
-     * sample block from the audio RX task (≈ aligned to this chunk, ~1 ms
-     * skew), so it tracks a chunk's level closely. A 1-chunk lag keeps the
-     * opening chunk of a real wake word: only a run of >=2 silent chunks
-     * is dropped, so a word starting from silence still reaches the model. */
+     * ~12 ms per 512-sample chunk at 240 MHz; running it 31.25x/s in silence
+     * burns ~38 % of one core and keeps IDLE starved at boot. RMS is the
+     * latest 528-sample block from the audio RX task (≈ aligned to this
+     * chunk, ~1 ms skew), so it tracks a chunk's level closely. A 1-chunk lag
+     * keeps the opening chunk of a real wake word: only a run of >=2 silent
+     * chunks is dropped, so a word starting from silence still reaches the
+     * model. */
     if (app_audio_mic_rms() < WAKE_VAD_RMS_MIN) {
         if (++s_silent_runs < 2) {
             /* First silent chunk: still detect so the word's onset is seen. */
@@ -185,7 +188,7 @@ static void on_chunk(int16_t *chunk, void *ctx)
         w->channel_verified++;
     } else if (r == WAKENET_DETECTED) {
         w->detected = true;
-        ESP_LOGI(TAG, "DETECTED (chunks=%u)", w->channel_verified);
+        ESP_LOGI(TAG, "DETECTED (verified=%u)", w->channel_verified);
     }
     /* Throttled perf line, one per 100 detected chunks (~3 s): reports
      * detect cost so a stalled or slow detector is visible (mirrors the
