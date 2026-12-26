@@ -180,8 +180,7 @@ def _open_no_dtr(port: str, timeout: float | None = None):
             parity=serial.PARITY_NONE,
             stopbits=serial.STOPBITS_ONE,
             dsrdtr=False,   # never assert DTR/RTS at open: USB reset!
-            rts=False,
-            dtr=False,
+            rtscts=False,
             xonxoff=False,
         )
     except serial.SerialException as e:

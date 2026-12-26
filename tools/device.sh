@@ -99,6 +99,15 @@ if [ -z "$ESPFLASH_BIN" ]; then
     exit 1
 fi
 
+
+# Python with pyserial for the benign live-log path (serial_guard.py needs
+# pyserial; prefer a python that already has it, else use uv to supply it).
+PY_SERIAL=""
+if python3 -c 'import serial' >/dev/null 2>&1; then
+    PY_SERIAL="python3"
+elif command -v uv >/dev/null 2>&1; then
+    PY_SERIAL="uv run --with pyserial python3"
+fi
 # --- Port discovery -----------------------------------------------------
 # CoreS3 enumerates as a USB-Serial-JTAG CDC device: /dev/cu.usbmodem*.
 # Pick the newest-present one; allow explicit override as $1 where relevant.
@@ -500,34 +509,51 @@ PY
     echo "Next: ./tools/device.sh log 18 boot   (do NOT cat the port yourself)"
 }
 
-cmd_log() {
-    local sec="${1:-20}"
-    local mode="${2:-boot}"
-    local port
-    port="$(require_port "${3:-}")"
+    cmd_log() {
+        local sec="${1:-20}"
+        local mode="${2:-boot}"
+        local port
+        port="$(require_port "${3:-}")"
 
-    case "$mode" in
-        boot) after="hard-reset" ;;
-        live) after="no-reset" ;;
-        *) echo "error: MODE must be 'boot' or 'live' (got '$mode')." >&2; exit 1 ;;
-    esac
+        case "$mode" in
+            boot|live) ;;
+            *) echo "error: MODE must be 'boot' or 'live' (got '$mode')." >&2; exit 1 ;;
+        esac
 
-    mkdir -p "${LOG_DIR:-$PROJECT_DIR/logs}"
-    local stamp
-    stamp="$(date '+%Y%m%d-%H%M%S')"
-    local logfile="${LOG_DIR:-$PROJECT_DIR/logs}/${stamp}-${mode}.log"
+        mkdir -p "${LOG_DIR:-$PROJECT_DIR/logs}"
+        local stamp
+        stamp="$(date '+%Y%m%d-%H%M%S')"
+        local logfile="${LOG_DIR:-$PROJECT_DIR/logs}/${stamp}-${mode}.log"
 
-    echo "Capturing '$mode' log for ${sec}s on $port -> $logfile"
-    echo "(single reader: espflash via PTY; do not open the port elsewhere)"
+        if [ "$mode" = "live" ]; then
+            # Live capture: a running app owns USB-Serial-JTAG, and espflash's
+            # monitor opens with DTR/RTS asserted -> "Failed to connect" and
+            # risks a USB reset. serial_guard.py opens with a benign handshake
+            # (dtr=False rts=False) and reads the console stream in place.
+            echo "Capturing 'live' log for ${sec}s on $port -> $logfile"
+            echo "(single reader: serial_guard benign open; never DTR/RTS)"
+            if [ -n "$PY_SERIAL" ]; then
+                $PY_SERIAL "$PROJECT_DIR/tools/serial_guard.py" capture \
+                    "$port" "$logfile" "$sec" || true
+            else
+                echo "note: pyserial unavailable (no uv); " \
+                     "falling back to espflash monitor" >&2
+                python3 "$PROJECT_DIR/tools/capture_log.py" \
+                    --port "$port" --espflash "$ESPFLASH_BIN" \
+                    --seconds "$sec" --mode live --out "$logfile" || true
+            fi
+        else
+            echo "Capturing 'boot' log for ${sec}s on $port -> $logfile"
+            echo "(single reader: espflash via PTY; do not open the port elsewhere)"
+            python3 "$PROJECT_DIR/tools/capture_log.py" \
+                --port "$port" --espflash "$ESPFLASH_BIN" \
+                --seconds "$sec" --mode boot --out "$logfile" || true
+        fi
 
-    python3 "$PROJECT_DIR/tools/capture_log.py" \
-        --port "$port" --espflash "$ESPFLASH_BIN" \
-        --seconds "$sec" --mode "$mode" --out "$logfile" || true
-
-    echo "Log saved: $logfile"
-    echo "--- tail ---"
-    tail -n 25 "$logfile" 2>/dev/null || true
-}
+        echo "Log saved: $logfile"
+        echo "--- tail ---"
+        tail -n 25 "$logfile" 2>/dev/null || true
+    }
 
 cmd_monitor() {
     local port
