@@ -108,7 +108,7 @@ typedef struct {
 /*
  * Reusable working set for tracker_step().
  *
- * A full-resolution frame (16x16 blocks) needs ~3.9 KiB of scratch: the
+ * A full-resolution frame (16x16 blocks) needs ~3.25 KiB of scratch: the
  * current luma grid, the temporal filter mask, the labelled blobs and the
  * flood-fill working arrays. That exceeds the camera task's 4096 B stack
  * once a single `tracker_step` frame plus its own locals is on it, so the

@@ -13,7 +13,7 @@ Why this exists (2026-12-25 incident):
 This tool is the enforcement point. It is deliberately a stdlib-only
 wrapper (no pyserial dependency) so the occupancy check always works;
 `open` additionally uses pyserial if installed and enforces a benign
-handshake (dtr=False rts=False dsrdtr=False).
+handshake (dtr/rts cleared as properties, dsrdtr/rtscts False).
 
 Subcommands:
   check <port>                 Occupancy check only. Exit 0 = free,
@@ -171,18 +171,28 @@ def _open_no_dtr(port: str, timeout: float | None = None):
     if serial is None:
         return None
     try:
-        return serial.Serial(
-            port,
+        # `dtr`/`rts` are properties, not __init__ kwargs (passing them as
+        # kwargs raises ValueError). Build the port object closed, clear the
+        # handshake states, then open: with dsrdtr/rtscts False, open() calls
+        # _update_{dtr,rts}_state() and honours the benign values instead of
+        # asserting DTR/RTS (which USB-resets the ESP32-S3 USB-Serial-JTAG).
+        s = serial.Serial(
+            port=None,
             baudrate=115200,
             timeout=timeout,
             write_timeout=2,
             bytesize=serial.EIGHTBITS,
             parity=serial.PARITY_NONE,
             stopbits=serial.STOPBITS_ONE,
-            dsrdtr=False,   # never assert DTR/RTS at open: USB reset!
+            dsrdtr=False,
             rtscts=False,
             xonxoff=False,
         )
+        s.dtr = False
+        s.rts = False
+        s.port = port
+        s.open()
+        return s
     except serial.SerialException as e:
         print(f"serial_guard: cannot open {port}: {e}", file=sys.stderr)
         return None

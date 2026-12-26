@@ -101,6 +101,8 @@ typedef struct {
     uint32_t next_fire_ms;
     uint32_t channel_verified;
     uint32_t gated;
+    uint32_t detect_chunks;
+    uint64_t detect_us;
 } wake_state_t;
 
 static wake_state_t s_wake EXT_RAM_BSS_ATTR = {0};
@@ -174,12 +176,29 @@ static void on_chunk(int16_t *chunk, void *ctx)
     } else {
         s_silent_runs = 0;
     }
+    /* µs, not ms: now_ms() would quantise a ~25 ms detect to ±1 ms. */
+    int64_t t0 = esp_timer_get_time();
     wakenet_state_t r = w->iface->detect(w->model, chunk);
+    w->detect_us += esp_timer_get_time() - t0;
+    w->detect_chunks++;
     if (r == WAKENET_CHANNEL_VERIFIED) {
         w->channel_verified++;
     } else if (r == WAKENET_DETECTED) {
         w->detected = true;
         ESP_LOGI(TAG, "DETECTED (chunks=%u)", w->channel_verified);
+    }
+    /* Throttled perf line, one per 100 detected chunks (~3 s): reports
+     * detect cost so a stalled or slow detector is visible (mirrors the
+     * Rust wake_word.rs `wake-word: consuming` probe). Cumulative
+     * counters reset here; the fields stay so a debugger can read them. */
+    if (w->detect_chunks >= 100u) {
+        ESP_LOGI(TAG,
+                 "wake perf chunks=%u avg_us=%u total_us=%u",
+                 (unsigned)w->detect_chunks,
+                 (unsigned)(w->detect_us / w->detect_chunks),
+                 (unsigned)w->detect_us);
+        w->detect_chunks = 0;
+        w->detect_us = 0;
     }
 }
 

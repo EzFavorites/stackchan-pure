@@ -69,7 +69,7 @@ static uint8_t s_cascade_phase;
 /* 96x96 ROI integral images (~122 KiB), PSRAM-resident. NULL when the
  * allocation fails — the cascade is then skipped (tracking-only). */
 static tracker_cascade_scratch_t *s_cascade_scratch;
-/* tracker_step working set (~3.9 KiB: current luma grid, temporal mask,
+/* tracker_step working set (~3.25 KiB: current luma grid, temporal mask,
  * blob list, flood-fill stacks). Moved off the 4096 B camera-task stack
  * into PSRAM — mirrors s_cascade_scratch. NULL when allocation fails
  * (tracking is then skipped rather than overflowing the stack). */
@@ -499,30 +499,30 @@ static void camera_task(void *arg)
                 s_perf.pub_sum += us;
                 if (us > s_perf.pub_max) s_perf.pub_max = us;
             }
-                if (++s_perf.n >= 32) {
-                    HW_LOGI("camera",
-                            "f32 int=%lu/%lu fetch=%lu/%lu blit=%lu/%lu"
-                            " track=%lu/%lu pub=%lu/%lu fails=%lu hwm=%u",
-                            (unsigned long)(s_perf.int_sum / s_perf.n),
-                            (unsigned long)s_perf.int_max,
-                            (unsigned long)(s_perf.fetch_sum / s_perf.n),
-                            (unsigned long)s_perf.fetch_max,
-                            (unsigned long)(s_perf.blit_sum / s_perf.n),
-                            (unsigned long)s_perf.blit_max,
-                            (unsigned long)(s_perf.track_sum / s_perf.n),
-                            (unsigned long)s_perf.track_max,
-                            (unsigned long)(s_perf.pub_sum / s_perf.n),
-                            (unsigned long)s_perf.pub_max,
-                            (unsigned long)s_perf.fails,
-                            (unsigned)uxTaskGetStackHighWaterMark(s_task));
-                    s_perf.n = 0;
-                    s_perf.fetch_sum = s_perf.fetch_max = 0;
-                    s_perf.blit_sum = s_perf.blit_max = 0;
-                    s_perf.track_sum = s_perf.track_max = 0;
-                    s_perf.pub_sum = s_perf.pub_max = 0;
-                    s_perf.int_sum = s_perf.int_max = 0;
-                }
+            if (++s_perf.n >= 32) {
+                HW_LOGI("camera",
+                        "f32 int=%lu/%lu fetch=%lu/%lu blit=%lu/%lu"
+                        " track=%lu/%lu pub=%lu/%lu fails=%lu hwm=%u",
+                        (unsigned long)(s_perf.int_sum / s_perf.n),
+                        (unsigned long)s_perf.int_max,
+                        (unsigned long)(s_perf.fetch_sum / s_perf.n),
+                        (unsigned long)s_perf.fetch_max,
+                        (unsigned long)(s_perf.blit_sum / s_perf.n),
+                        (unsigned long)s_perf.blit_max,
+                        (unsigned long)(s_perf.track_sum / s_perf.n),
+                        (unsigned long)s_perf.track_max,
+                        (unsigned long)(s_perf.pub_sum / s_perf.n),
+                        (unsigned long)s_perf.pub_max,
+                        (unsigned long)s_perf.fails,
+                        (unsigned)uxTaskGetStackHighWaterMark(s_task));
+                s_perf.n = 0;
+                s_perf.fetch_sum = s_perf.fetch_max = 0;
+                s_perf.blit_sum = s_perf.blit_max = 0;
+                s_perf.track_sum = s_perf.track_max = 0;
+                s_perf.pub_sum = s_perf.pub_max = 0;
+                s_perf.int_sum = s_perf.int_max = 0;
             }
+        }
 
         /* Not released above when the tracker is disabled or the frame is
          * short (no `data` consumer): re-queue it for the DVP. */
@@ -545,7 +545,7 @@ esp_err_t app_camera_init(void)
     /* 4096 B was too small: camera_task's frame alone is 1712 B (measured
      * with -fstack-usage; heavy inlining of blit/classify/tracker paths),
      * and the runtime peak adds the non-inlined callee chains (esp_log
-     * printf, tracker_step 384 B, cascade slice 144+96+80 B, the ESP-LCD
+     * printf, cascade slice 144+96+80 B, the ESP-LCD
      * draw_bitmap path) that run the DVP pipeline + display blit on one task.
      * A 4096 B stack overflows under follow+blit load. */
     /* STAGED core split: camera and dvp_task stay on core 1 together (the
