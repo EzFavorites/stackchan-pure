@@ -28,6 +28,12 @@ echo "== face dirty-band blit =="
     "$FIRMWARE_DIR/components/app_face/app_face.c" \
     -lm -o "$OUT_DIR/test_face_dirty"
 "$OUT_DIR/test_face_dirty"
+echo "== display band copy (dirty-band stride) =="
+"$CC" -std=c11 -O2 -Wall -Wextra \
+    -I"$FIRMWARE_DIR/components/bsp_cores3/include" \
+    "$TESTS_DIR/test_display_band.c" \
+    -o "$OUT_DIR/test_display_band"
+"$OUT_DIR/test_display_band"
 echo "== wake_framer =="
 "$CC" -std=c11 -O2 -Wall -Wextra \
     -I"$FIRMWARE_DIR/components/app_wake_word" \

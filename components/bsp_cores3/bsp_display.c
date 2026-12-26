@@ -11,6 +11,7 @@
 #include <freertos/task.h>
 #include <string.h>
 #include "hw_trace.h"
+#include "bsp_display_band.h"
 
 /* Panel wire order. The Rust reference (mipidsi ILI9342CRgb565,
  * ColorOrder::Bgr + ColorInversion::Inverted) emits RGB565 pixels
@@ -19,14 +20,20 @@
  * The camera RGB565X frame is already wire-order, so bsp_display_blit_be
  * memcpys it as-is. bsp_display_blit's contract: native-LE in, BE on the
  * wire; bsp_display_blit_be's: BE bytes in, unchanged on the wire. */
-static inline uint16_t lcd_swap16(uint16_t v)
-{
-    return (uint16_t)((v >> 8) | (v << 8));
-}
 
 /* Band geometry + the async-transfer wait budget. 240/8 = 30 bands; the
  * counting semaphore holds that many outstanding completions at worst. */
-enum { BAND_ROWS = 8, BAND_COUNT_MAX = 30, BLIT_TX_TIMEOUT_MS = 200 };
+enum {
+    BAND_ROWS = BSP_BAND_ROWS, BAND_COUNT_MAX = BSP_BAND_COUNT_MAX,
+    BLIT_TX_TIMEOUT_MS = 200,
+    /* Give the low-priority sensor hub a scheduling point during a long
+     * full-frame blit. The original Rust build yields after each
+     * BLIT_YIELD_BUDGET_US of copy+submit work; without it the avatar task
+     * (p4) burns all 30 bands back-to-back (~30 ms) and the sensors task
+     * (p2) misses its 10 ms IMU beat -> watchdog imu stale. Matches
+     * crates/stackchan-firmware/src/main.rs BLIT_YIELD_BUDGET_US. */
+    BLIT_YIELD_BUDGET_US = 4000,
+};
 
 /*
  * CoreS3 LCD BSP: panel init + full-frame RGB565 blit.
@@ -269,6 +276,7 @@ static esp_err_t blit_spans(const uint16_t *frame, bool be_copy,
     bsp_spi_bus_lock();
     bsp_spi_bus_lcd_mode();
     esp_err_t ret = ESP_OK;
+    int64_t yield_budget = 0;
     for (int bi = 0; bi < BAND_COUNT_MAX; ++bi) {
         int y0 = bi * BAND_ROWS;
         int rows = BSP_LCD_HEIGHT - y0 < BAND_ROWS ? BSP_LCD_HEIGHT - y0 : BAND_ROWS;
@@ -281,22 +289,13 @@ static esp_err_t blit_spans(const uint16_t *frame, bool be_copy,
             bx0 = a;
             bx1 = b;
         }
-        size_t pixels = (size_t)rows * (size_t)(bx1 - bx0);
-        const uint16_t *src = frame + (size_t)y0 * BSP_LCD_WIDTH + bx0;
         int64_t t0 = esp_timer_get_time();
-        if (be_copy) {
-            /* Camera RGB565X bytes are already wire order (BE): memcpy,
-             * no per-pixel swap. */
-            memcpy(band, src, pixels * sizeof(uint16_t));
-        } else {
-            /* Native little-endian canvas -> big-endian wire, matching
-             * the Rust ILI9342CRgb565. Swap here (not at the callers) so
-             * every path (avatar face + camera preview) shares one wire
-             * contract. */
-            for (size_t i = 0; i < pixels; ++i) {
-                band[i] = lcd_swap16(src[i]);
-            }
-        }
+        /* Per-row copy: the band buffer is tightly packed (stride bx1-bx0)
+         * while the frame row stride is BSP_LCD_WIDTH. be_copy: camera
+         * RGB565X bytes are already wire order -> memcpy; else native-LE
+         * canvas -> BE wire swap. */
+        bsp_display_band_copy(band, frame, BSP_LCD_WIDTH, y0, rows, bx0, bx1,
+                              be_copy);
         int64_t t1 = esp_timer_get_time();
         esp_err_t err = esp_lcd_panel_draw_bitmap(s_panel, bx0, y0, bx1,
                                                   y0 + rows, band);
@@ -329,6 +328,11 @@ static esp_err_t blit_spans(const uint16_t *frame, bool be_copy,
         s_blit_dma_sum += dma_us;
         if (copy_us > s_blit_copy_max) s_blit_copy_max = copy_us;
         if (dma_us > s_blit_dma_max) s_blit_dma_max = dma_us;
+        yield_budget += copy_us + dma_us;
+        if (yield_budget >= BLIT_YIELD_BUDGET_US) {
+            yield_budget = 0;
+            vTaskDelay(pdMS_TO_TICKS(1));
+        }
     }
     bsp_spi_bus_unlock();
     xSemaphoreGive(s_lock);
