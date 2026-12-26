@@ -173,7 +173,7 @@ char *app_health_tasks_json(void)
         "app_mdns", "app_time", "chime", "sensors", "audio_play",
         "audio_rx", "wake_word", "sidecar",
         "reminders", "console", "ota_trial", "httpd", "ws_state",
-        "net_watch", "web_guard", "rescue",
+        "net_watch", "web_guard", "rescue", "camera",
     };
     cJSON *stacks = cJSON_CreateArray();
     for (size_t i = 0; i < sizeof(k_tasks) / sizeof(k_tasks[0]); ++i) {

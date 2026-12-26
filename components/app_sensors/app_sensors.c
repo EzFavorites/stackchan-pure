@@ -85,7 +85,10 @@ static void sensor_task(void *arg)
     app_health_beat(APP_CH_AMBIENT);
     app_health_beat(APP_CH_POWER);
 
-    /* Slow init runs here, off the boot path. */
+    /* Slow init runs here, off the boot path. bsp_sensors_init_imu()
+     * internally retries the contention-sensitive BMI270 sequence, so a
+     * boot I2C burst (camera SCCB STREAMON, display LED, audio codec on the
+     * shared I2C1 bus) does not permanently disable head tracking. */
     esp_err_t imu_err = bsp_sensors_init_imu();
     if (imu_err != ESP_OK && imu_err != ESP_ERR_INVALID_STATE) {
         ESP_LOGW(TAG, "IMU init: %s", esp_err_to_name(imu_err));
@@ -101,6 +104,7 @@ static void sensor_task(void *arg)
     }
 
     TickType_t now = xTaskGetTickCount();
+
     TickType_t imu_due    = now;
     TickType_t touch_due  = now + pdMS_TO_TICKS(200); /* POST_INIT_SETTLE_MS */
     TickType_t amb_due    = now;
@@ -193,7 +197,23 @@ esp_err_t app_sensors_init(void)
         return err;
     }
 
-    BaseType_t ok = xTaskCreate(sensor_task, "sensors", 4096, NULL, 2, NULL);
+    /* Pin to core 0 and give it a priority ABOVE the avatar render task.
+     * Core 0 hosts wake_word (p4) + app_avatar (p4); core 1 is saturated by
+     * dvp_task (p23) + camera/audio_rx (p5), so core 0 it is.
+     *
+     * Priority 5 (above app_avatar's 4), not 2: this task is I/O-bound —
+     * a 12-byte I2C read every 10 ms that then sleeps — so it uses ~1 % of
+     * core 0. At priority 2 it could not preempt the p4 avatar task, whose
+     * ~120 ms face-render + blit burst burned all of the core, and a
+     * vTaskDelay(10 ms) here returned up to ~170 ms late. The result was
+     * 32-39 IMU beats per 2 s window against a min_per_window of 40, so
+     * app_boot kept declaring the imu channel stale and resetting. Above
+     * the avatar the task preempts that burst and holds its 10 ms grid.
+     * (STAGED core split + priority — re-evaluate once the seven per-device
+     * polls are merged into one sensor_hub task behind a FIFO I2C ticket
+     * lock, as in the original Rust build.) */
+    BaseType_t ok = xTaskCreatePinnedToCore(
+        sensor_task, "sensors", 4096, NULL, 5, NULL, 0);
     if (ok != pdPASS) {
         vSemaphoreDelete(s_lock);
         s_lock = NULL;

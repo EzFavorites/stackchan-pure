@@ -98,6 +98,32 @@ typedef struct {
     tracker_pose_t published_pose;   /* EMA output published to callers */
     uint32_t idle_ms;
 } tracker_t;
+/* One blob from connected-component labelling. */
+typedef struct {
+    uint16_t sum_x;
+    uint16_t sum_y;
+    uint16_t cell_count;
+} tracker_blob_t;
+
+/*
+ * Reusable working set for tracker_step().
+ *
+ * A full-resolution frame (16x16 blocks) needs ~3.9 KiB of scratch: the
+ * current luma grid, the temporal filter mask, the labelled blobs and the
+ * flood-fill working arrays. That exceeds the camera task's 4096 B stack
+ * once a single `tracker_step` frame plus its own locals is on it, so the
+ * scratch is a caller-owned object — allocated from PSRAM in the firmware
+ * (mirroring `tracker_cascade_scratch_t`) and stack-allocated by the host
+ * tests. `tracker_step` writes all of it before reading it.
+ */
+typedef struct {
+    uint8_t curr_grid[TRACKER_MAX_BLOCKS];
+    bool filtered[TRACKER_MAX_BLOCKS];
+    tracker_blob_t blobs[TRACKER_MAX_BLOCKS];
+    bool visited[TRACKER_MAX_BLOCKS];
+    uint16_t stack_x[TRACKER_MAX_BLOCKS];
+    uint16_t stack_y[TRACKER_MAX_BLOCKS];
+} tracker_scratch_t;
 
 const tracker_config_t *tracker_default_config(void);
 
@@ -113,10 +139,12 @@ void tracker_reset(tracker_t *t);
  * Process one frame. `frame` must hold at least
  * frame_width * frame_height * 2 bytes of big-endian RGB565; frames
  * smaller than that produce a warmup result with the target unchanged.
- * `dt_ms` is the wall-clock interval since the previous step.
+ * `dt_ms` is the wall-clock interval since the previous step. `scratch`
+ * is the caller's reusable working set (see tracker_scratch_t).
  */
 tracker_outcome_t tracker_step(tracker_t *t, const uint8_t *frame,
-                               size_t frame_len, uint32_t dt_ms);
+                               size_t frame_len, uint32_t dt_ms,
+                               tracker_scratch_t *scratch);
 
 #ifdef __cplusplus
 }

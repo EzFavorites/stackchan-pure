@@ -80,6 +80,15 @@ CONFIG_SR_WN_WN9_XIAOTEXIAOTE_TTS2=y
 CONFIG_CAMERA_GC0308=y
 CONFIG_CAMERA_GC0308_DVP_RGB565_BE_320X240_20FPS=y
 CONFIG_CAMERA_GC0308_DVP_DEFAULT_FMT_RGB565_BE_320X240_20FPS=y
+# DVP DMA receive buffer: 16 KiB config -> hsize=7680, dma_buffer=15360 B.
+# The driver allocates this as ONE contiguous internal-DMA block and
+# re-creates the whole controller on every STREAMOFF/STREAMON (the 2选1
+# camera stop/start cycle). The internal heap's largest free DMA block is
+# ~27.6 KiB (fragmented), so the 32 KiB default -> 30720 B fails on re-arm
+# and the camera cannot restart after a listen window. 16 KiB halves the
+# block to 15360 B, fits with 12 KiB margin, and doubles the DMA interrupt
+# rate to 20 events/frame (still 20 FPS, ISR copies 7.5 KiB per event).
+CONFIG_CAM_CTRL_DVP_DMA_BUFFER_SIZE=16384
 # CONFIG_CAMERA_GC0308_DVP_YUV422_YUYV_640X480_16FPS is not set
 # CONFIG_CAMERA_GC0308_DVP_YUV422_320X240_20FPS is not set
 # --- BLE (NimBLE) ---
@@ -99,3 +108,10 @@ CONFIG_BT_NIMBLE_ATT_PREFERRED_MTU=512
 CONFIG_BT_NIMBLE_SM_LEGACY=y
 CONFIG_BT_NIMBLE_SM_SC=y
 CONFIG_BT_NIMBLE_HOST_TASK_STACK_SIZE=4096
+
+# WAKE/CAMERA 2选1 (owner): pin the lwIP tcpip_thread ("tiT") to CPU0 so it
+# cannot migrate onto CPU1, which runs the wake detector at idle and the
+# camera + dvp_task ~91 % when woken. CPU0 has 30 %+ headroom.
+CONFIG_LWIP_TCPIP_TASK_AFFINITY_CPU0=y
+CONFIG_LWIP_TCPIP_TASK_AFFINITY=0x0
+

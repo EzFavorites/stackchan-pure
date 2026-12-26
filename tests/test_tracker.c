@@ -25,6 +25,10 @@
 
 static int failures;
 static int checks;
+/* tracker_step now takes a caller-owned working set; the host tests are
+ * single-threaded so one shared scratch is safe (the firmware allocates
+ * one per camera task from PSRAM). */
+static tracker_scratch_t s_scratch;
 
 #define CHECK(cond)                                                       \
     do {                                                                  \
@@ -97,7 +101,7 @@ static void test_warmup_holds_neutral(void)
     tracker_init(&t, NULL);
     size_t len;
     uint8_t *f = flat_frame(64, &len);
-    tracker_outcome_t o = tracker_step(&t, f, len, 33);
+    tracker_outcome_t o = tracker_step(&t, f, len, 33, &s_scratch);
     CHECK(o.motion == TRACKER_MOTION_WARMUP);
     CHECK(o.target.pan_deg == 0.0f && o.target.tilt_deg == 0.0f);
     free(f);
@@ -109,9 +113,9 @@ static void test_no_motion_holds_pose_until_idle_timeout(void)
     tracker_init(&t, NULL);
     size_t len;
     uint8_t *f = flat_frame(64, &len);
-    tracker_outcome_t o = tracker_step(&t, f, len, 33);
+    tracker_outcome_t o = tracker_step(&t, f, len, 33, &s_scratch);
     CHECK(o.motion == TRACKER_MOTION_WARMUP);
-    o = tracker_step(&t, f, len, 33);
+    o = tracker_step(&t, f, len, 33, &s_scratch);
     CHECK(o.motion == TRACKER_MOTION_HOLDING);
     CHECK(o.target.pan_deg == 0.0f && o.target.tilt_deg == 0.0f);
     free(f);
@@ -125,12 +129,12 @@ static void test_idle_timeout_returns_toward_neutral(void)
     t.target_pose.tilt_deg = 10.0f;
     size_t len;
     uint8_t *blank = flat_frame(64, &len);
-    tracker_outcome_t o = tracker_step(&t, blank, len, 33);
+    tracker_outcome_t o = tracker_step(&t, blank, len, 33, &s_scratch);
     (void)o;
     float last_pan = t.target_pose.pan_deg;
     float last_tilt = t.target_pose.tilt_deg;
     for (int i = 0; i < 130; ++i) {
-        o = tracker_step(&t, blank, len, 33);
+        o = tracker_step(&t, blank, len, 33, &s_scratch);
         last_pan = o.target.pan_deg;
         last_tilt = o.target.tilt_deg;
     }
@@ -145,11 +149,11 @@ static void test_patch_appears_right_pans_head_right(void)
     tracker_init(&t, NULL);
     size_t len;
     uint8_t *blank = flat_frame(20, &len);
-    tracker_outcome_t o = tracker_step(&t, blank, len, 33);
+    tracker_outcome_t o = tracker_step(&t, blank, len, 33, &s_scratch);
     (void)o;
     uint8_t *f2 = flat_frame(20, &len);
     paint_patch(f2, 240, 80, 80, 80, 230);
-    o = tracker_step(&t, f2, len, 33);
+    o = tracker_step(&t, f2, len, 33, &s_scratch);
     CHECK(o.motion == TRACKER_MOTION_TRACKING);
     CHECK(o.has_centroid);
     CHECK(o.centroid_nx > 0.0f);
@@ -165,11 +169,11 @@ static void test_patch_appears_high_tilts_head_up(void)
     tracker_init(&t, NULL);
     size_t len;
     uint8_t *blank = flat_frame(20, &len);
-    tracker_outcome_t o = tracker_step(&t, blank, len, 33);
+    tracker_outcome_t o = tracker_step(&t, blank, len, 33, &s_scratch);
     (void)o;
     uint8_t *f2 = flat_frame(20, &len);
     paint_patch(f2, 120, 0, 80, 80, 230);
-    o = tracker_step(&t, f2, len, 33);
+    o = tracker_step(&t, f2, len, 33, &s_scratch);
     CHECK(o.motion == TRACKER_MOTION_TRACKING);
     CHECK(o.has_centroid);
     CHECK(o.centroid_ny < 0.0f);
@@ -184,11 +188,11 @@ static void test_patch_appears_low_clamps_tilt_to_zero(void)
     tracker_init(&t, NULL);
     size_t len;
     uint8_t *blank = flat_frame(20, &len);
-    tracker_outcome_t o = tracker_step(&t, blank, len, 33);
+    tracker_outcome_t o = tracker_step(&t, blank, len, 33, &s_scratch);
     (void)o;
     uint8_t *f2 = flat_frame(20, &len);
     paint_patch(f2, 120, 160, 80, 80, 230);
-    o = tracker_step(&t, f2, len, 33);
+    o = tracker_step(&t, f2, len, 33, &s_scratch);
     CHECK(o.motion == TRACKER_MOTION_TRACKING);
     CHECK(o.has_centroid);
     CHECK(o.centroid_ny > 0.0f);
@@ -203,10 +207,10 @@ static void test_global_lighting_change_is_rejected(void)
     tracker_init(&t, NULL);
     size_t len;
     uint8_t *dark = flat_frame(10, &len);
-    tracker_outcome_t o = tracker_step(&t, dark, len, 33);
+    tracker_outcome_t o = tracker_step(&t, dark, len, 33, &s_scratch);
     (void)o;
     uint8_t *bright = flat_frame(220, &len);
-    o = tracker_step(&t, bright, len, 33);
+    o = tracker_step(&t, bright, len, 33, &s_scratch);
     CHECK(o.motion == TRACKER_MOTION_GLOBAL_EVENT);
     CHECK(o.target.pan_deg == 0.0f && o.target.tilt_deg == 0.0f);
     free(dark);
@@ -221,11 +225,11 @@ static void test_dead_zone_suppresses_centred_motion(void)
     tracker_init(&t, &cfg);
     size_t len;
     uint8_t *blank = flat_frame(20, &len);
-    tracker_outcome_t o = tracker_step(&t, blank, len, 33);
+    tracker_outcome_t o = tracker_step(&t, blank, len, 33, &s_scratch);
     (void)o;
     uint8_t *f2 = flat_frame(20, &len);
     paint_patch(f2, 130, 90, 60, 60, 230);
-    o = tracker_step(&t, f2, len, 33);
+    o = tracker_step(&t, f2, len, 33, &s_scratch);
     CHECK(o.motion == TRACKER_MOTION_TRACKING);
     CHECK(o.target.pan_deg == 0.0f && o.target.tilt_deg == 0.0f);
     free(blank);
@@ -238,10 +242,10 @@ static void test_reset_clears_state(void)
     tracker_init(&t, NULL);
     size_t len;
     uint8_t *f = flat_frame(64, &len);
-    tracker_outcome_t o = tracker_step(&t, f, len, 33);
+    tracker_outcome_t o = tracker_step(&t, f, len, 33, &s_scratch);
     (void)o;
     tracker_reset(&t);
-    o = tracker_step(&t, f, len, 33);
+    o = tracker_step(&t, f, len, 33, &s_scratch);
     CHECK(o.motion == TRACKER_MOTION_WARMUP);
     free(f);
 }
@@ -254,9 +258,9 @@ static void test_default_alpha_publishes_accumulator_one_for_one(void)
     t.target_pose.tilt_deg = 5.0f;
     size_t len;
     uint8_t *f = flat_frame(64, &len);
-    tracker_outcome_t o = tracker_step(&t, f, len, 33);
+    tracker_outcome_t o = tracker_step(&t, f, len, 33, &s_scratch);
     (void)o;
-    o = tracker_step(&t, f, len, 33);
+    o = tracker_step(&t, f, len, 33, &s_scratch);
     CHECK(fabsf(o.target.pan_deg - t.target_pose.pan_deg) < 1e-6f);
     CHECK(fabsf(o.target.tilt_deg - t.target_pose.tilt_deg) < 1e-6f);
     free(f);
@@ -272,11 +276,11 @@ static void test_alpha_below_one_smooths_published_toward_target(void)
     t.target_pose.tilt_deg = 0.0f;
     size_t len;
     uint8_t *f = flat_frame(64, &len);
-    tracker_outcome_t o = tracker_step(&t, f, len, 33);
+    tracker_outcome_t o = tracker_step(&t, f, len, 33, &s_scratch);
     (void)o;
     CHECK_NEAR(tracker_target_pose(&t).pan_deg, 10.0f, 0.01f);
     for (int i = 0; i < 3; ++i) {
-        o = tracker_step(&t, f, len, 33);
+        o = tracker_step(&t, f, len, 33, &s_scratch);
         (void)o;
     }
     CHECK_NEAR(tracker_target_pose(&t).pan_deg, 18.75f, 0.01f);
@@ -293,10 +297,10 @@ static void test_alpha_clamped_so_smoothing_never_stalls_at_zero(void)
     t.target_pose.tilt_deg = 0.0f;
     size_t len;
     uint8_t *f = flat_frame(64, &len);
-    tracker_outcome_t o = tracker_step(&t, f, len, 33);
+    tracker_outcome_t o = tracker_step(&t, f, len, 33, &s_scratch);
     (void)o;
     for (int i = 0; i < 49; ++i) {
-        o = tracker_step(&t, f, len, 33);
+        o = tracker_step(&t, f, len, 33, &s_scratch);
         (void)o;
     }
     CHECK(tracker_target_pose(&t).pan_deg > 1.0f);
@@ -313,7 +317,7 @@ static void test_reset_zeros_published_pose(void)
     t.target_pose.tilt_deg = 8.0f;
     size_t len;
     uint8_t *f = flat_frame(64, &len);
-    tracker_outcome_t o = tracker_step(&t, f, len, 33);
+    tracker_outcome_t o = tracker_step(&t, f, len, 33, &s_scratch);
     (void)o;
     CHECK(fabsf(tracker_target_pose(&t).pan_deg) > 0.0f);
     tracker_reset(&t);
@@ -329,7 +333,7 @@ static void test_step_with_undersized_frame_returns_warmup(void)
     tracker_t t;
     tracker_init(&t, NULL);
     uint8_t shortf[16] = {0};
-    tracker_outcome_t o = tracker_step(&t, shortf, sizeof(shortf), 33);
+    tracker_outcome_t o = tracker_step(&t, shortf, sizeof(shortf), 33, &s_scratch);
     CHECK(o.motion == TRACKER_MOTION_WARMUP);
     CHECK(o.fired_cells == 0);
     CHECK(o.candidate_count == 0);
@@ -344,12 +348,12 @@ static void test_target_pose_saturates_at_pan_clamp(void)
     uint8_t *blank = flat_frame(20, &len);
     uint8_t *patch = flat_frame(20, &len);
     paint_patch(patch, 240, 80, 80, 80, 230);
-    tracker_outcome_t o = tracker_step(&t, blank, len, 33);
+    tracker_outcome_t o = tracker_step(&t, blank, len, 33, &s_scratch);
     (void)o;
     for (int i = 0; i < 50; ++i) {
-        o = tracker_step(&t, patch, len, 33);
+        o = tracker_step(&t, patch, len, 33, &s_scratch);
         (void)o;
-        o = tracker_step(&t, blank, len, 33);
+        o = tracker_step(&t, blank, len, 33, &s_scratch);
         (void)o;
     }
     CHECK(fabsf(tracker_target_pose(&t).pan_deg - TRACKER_MAX_PAN_DEG) < 0.01f);

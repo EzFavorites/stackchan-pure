@@ -501,7 +501,15 @@ esp_err_t app_audio_init(void)
     }
     esp_err_t mic_err = bsp_audio_mic_open(BSP_MIC_SAMPLE_RATE_HZ);
     if (mic_err == ESP_OK) {
-        if (xTaskCreate(audio_rx_task, "audio_rx", 4096, NULL, 5, NULL) != pdPASS) {
+        /* STAGED core split: audio_rx sits on core 1 with the camera
+         * pipeline (camera p5 + dvp_task p23), where its ~5 % load leaves
+         * IDLE1 a 16 % share. Core 0 is owned by wake_word + app_avatar, so
+         * leaving audio_rx unpinned lets it migrate there and starve one of
+         * them. Pinning it is the deterministic choice (opposite the
+         * original's core-0 audio, but that was under a cooperative
+         * executor; re-evaluate when detect() returns to ~9.25 ms). */
+        if (xTaskCreatePinnedToCore(audio_rx_task, "audio_rx", 4096, NULL, 5,
+                                    NULL, 1) != pdPASS) {
             ESP_LOGW(TAG, "mic RX task create failed; audio_rms stays 0");
         } else {
             s_mic_ready = true;

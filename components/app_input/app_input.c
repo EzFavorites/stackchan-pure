@@ -244,7 +244,8 @@ esp_err_t app_input_init(void)
         ESP_LOGE(TAG, "AXP2101 button: enable edge IRQs failed; power button disabled");
     }
 
-    if (xTaskCreate(input_task, "app_input", 4096, NULL, 3, NULL) != pdPASS) {
+    /* WAKE/CAMERA 2选1 (owner): pinned to CPU0 (see audio_debug.c). */
+    if (xTaskCreatePinnedToCore(input_task, "app_input", 4096, NULL, 3, NULL, 0) != pdPASS) {
         return ESP_ERR_NO_MEM;
     }
 

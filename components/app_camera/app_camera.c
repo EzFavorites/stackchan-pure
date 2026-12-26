@@ -33,8 +33,10 @@
 #include <esp_log.h>
 #include <esp_timer.h>
 #include <freertos/FreeRTOS.h>
+#include <freertos/task.h>
 #include "hw_trace.h"
 #include <string.h>
+
 
 static const char *TAG = "app/camera";
 
@@ -67,6 +69,11 @@ static uint8_t s_cascade_phase;
 /* 96x96 ROI integral images (~122 KiB), PSRAM-resident. NULL when the
  * allocation fails — the cascade is then skipped (tracking-only). */
 static tracker_cascade_scratch_t *s_cascade_scratch;
+/* tracker_step working set (~3.9 KiB: current luma grid, temporal mask,
+ * blob list, flood-fill stacks). Moved off the 4096 B camera-task stack
+ * into PSRAM — mirrors s_cascade_scratch. NULL when allocation fails
+ * (tracking is then skipped rather than overflowing the stack). */
+static tracker_scratch_t *s_tracker_scratch;
 
 /* HW trace: per-segment frame-loop timings (esp_timer µs, sums+maxes,
  * one [hw]camera line every 32 frames). Segments: fetch (incl. the DQBUF
@@ -182,6 +189,12 @@ static void camera_task(void *arg)
     if (s_cascade_scratch == NULL) {
         ESP_LOGW(TAG, "cascade scratch alloc failed; tracking-only");
     }
+    s_tracker_scratch = (tracker_scratch_t *)heap_caps_malloc(
+        sizeof(tracker_scratch_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (s_tracker_scratch == NULL) {
+        ESP_LOGW(TAG, "tracker scratch alloc failed; tracking skipped");
+    }
+
 
 
     for (;;) {
@@ -207,8 +220,15 @@ static void camera_task(void *arg)
          * then can't spam 20 FPS `RX:` errors + 1 s DQBUF blocks + shared
          * I2C load into the sensor (IMU) task. Re-arm on the next consumer
          * or after a fail-stopped backoff window. */
+        /* WAKE/CAMERA 2选1 (owner): the wake-word detector and the
+         * camera-follow pipeline are mutually exclusive, both on core 1.
+         * The camera may only stream while the bot is awake (a wake word
+         * opened a listen window); at idle the wake detector owns core 1 and
+         * the camera stays stopped. Preview (`camera_mode`) and a pending
+         * capture keep their original priority and are NOT gated. */
+        bool woken = app_avatar_is_awake();
         bool want = (app_avatar_camera_mode() && app_avatar_lcd_enabled())
-                 || app_avatar_camera_follow()
+                 || (app_avatar_camera_follow() && woken)
                  || s_capture_pending;
         if (!want) {
             if (bsp_camera_streaming()) {
@@ -376,11 +396,13 @@ static void camera_task(void *arg)
         }
         s_follow_prev = follow;
 
-        if (s_tracker_ready && len >= CAMERA_FRAME_BYTES && follow) {
+        if (s_tracker_ready && s_tracker_scratch != NULL &&
+            len >= CAMERA_FRAME_BYTES && follow) {
             uint32_t now = now_ms_cam();
             uint32_t dt_ms = now - s_last_step_ms;
             s_last_step_ms = now;
-            tracker_outcome_t o = tracker_step(&s_tracker, data, len, dt_ms);
+            tracker_outcome_t o = tracker_step(&s_tracker, data, len, dt_ms,
+                                              s_tracker_scratch);
             bool locked = tracker_latch_step(&s_latch, o.motion, now);
 
             /* ---- Face cascade gating (mirrors camera.rs) ----
@@ -477,29 +499,31 @@ static void camera_task(void *arg)
                 s_perf.pub_sum += us;
                 if (us > s_perf.pub_max) s_perf.pub_max = us;
             }
-            if (++s_perf.n >= 32) {
-                HW_LOGI("camera",
-                        "f32 int=%lu/%lu fetch=%lu/%lu blit=%lu/%lu"
-                        " track=%lu/%lu pub=%lu/%lu fails=%lu",
-                        (unsigned long)(s_perf.int_sum / s_perf.n),
-                        (unsigned long)s_perf.int_max,
-                        (unsigned long)(s_perf.fetch_sum / s_perf.n),
-                        (unsigned long)s_perf.fetch_max,
-                        (unsigned long)(s_perf.blit_sum / s_perf.n),
-                        (unsigned long)s_perf.blit_max,
-                        (unsigned long)(s_perf.track_sum / s_perf.n),
-                        (unsigned long)s_perf.track_max,
-                        (unsigned long)(s_perf.pub_sum / s_perf.n),
-                        (unsigned long)s_perf.pub_max,
-                        (unsigned long)s_perf.fails);
-                s_perf.n = 0;
-                s_perf.fetch_sum = s_perf.fetch_max = 0;
-                s_perf.blit_sum = s_perf.blit_max = 0;
-                s_perf.track_sum = s_perf.track_max = 0;
-                s_perf.pub_sum = s_perf.pub_max = 0;
-                s_perf.int_sum = s_perf.int_max = 0;
+                if (++s_perf.n >= 32) {
+                    HW_LOGI("camera",
+                            "f32 int=%lu/%lu fetch=%lu/%lu blit=%lu/%lu"
+                            " track=%lu/%lu pub=%lu/%lu fails=%lu hwm=%u",
+                            (unsigned long)(s_perf.int_sum / s_perf.n),
+                            (unsigned long)s_perf.int_max,
+                            (unsigned long)(s_perf.fetch_sum / s_perf.n),
+                            (unsigned long)s_perf.fetch_max,
+                            (unsigned long)(s_perf.blit_sum / s_perf.n),
+                            (unsigned long)s_perf.blit_max,
+                            (unsigned long)(s_perf.track_sum / s_perf.n),
+                            (unsigned long)s_perf.track_max,
+                            (unsigned long)(s_perf.pub_sum / s_perf.n),
+                            (unsigned long)s_perf.pub_max,
+                            (unsigned long)s_perf.fails,
+                            (unsigned)uxTaskGetStackHighWaterMark(s_task));
+                    s_perf.n = 0;
+                    s_perf.fetch_sum = s_perf.fetch_max = 0;
+                    s_perf.blit_sum = s_perf.blit_max = 0;
+                    s_perf.track_sum = s_perf.track_max = 0;
+                    s_perf.pub_sum = s_perf.pub_max = 0;
+                    s_perf.int_sum = s_perf.int_max = 0;
+                }
             }
-        }
+
         /* Not released above when the tracker is disabled or the frame is
          * short (no `data` consumer): re-queue it for the DVP. */
         if (!released) {
@@ -518,7 +542,20 @@ esp_err_t app_camera_init(void)
                  esp_err_to_name(err));
         return ESP_OK; /* non-fatal, mirrors audio/display init */
     }
-    if (xTaskCreate(camera_task, "camera", 4096, NULL, 5, &s_task) != pdPASS) {
+    /* 4096 B was too small: camera_task's frame alone is 1712 B (measured
+     * with -fstack-usage; heavy inlining of blit/classify/tracker paths),
+     * and the runtime peak adds the non-inlined callee chains (esp_log
+     * printf, tracker_step 384 B, cascade slice 144+96+80 B, the ESP-LCD
+     * draw_bitmap path) that run the DVP pipeline + display blit on one task.
+     * A 4096 B stack overflows under follow+blit load. */
+    /* STAGED core split: camera and dvp_task stay on core 1 together (the
+     * DVP pipeline must not straddle cores). This differs from the original,
+     * which put wake_word + camera on one core under a cooperative executor
+     * where they could not starve each other; FreeRTOS is preemptive, so the
+     * split is by measured load. Re-evaluate when detect() returns to the
+     * original's ~9.25 ms/chunk. */
+    if (xTaskCreatePinnedToCore(camera_task, "camera", 8192, NULL, 5,
+                                &s_task, 1) != pdPASS) {
         s_task = NULL;
         ESP_LOGW(TAG, "camera task create failed");
         /* Camera is streaming but has no consumer: tear it down so the

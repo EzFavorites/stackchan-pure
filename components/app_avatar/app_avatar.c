@@ -264,8 +264,18 @@ esp_err_t app_avatar_init(void)
     face_microsaccade_init(&s.microsaccade, 0xA17E5ACCu);
     face_mouth_from_audio_init(&s.mouth_from_audio);
     apply_flags_locked();
-
-    if (xTaskCreate(avatar_task, "app_avatar", 6144, NULL, 4, &s_task) != pdPASS) {
+    /* STAGED core split (re-evaluate once detect() is back near the
+     * original's ~9.25 ms/chunk): the original Rust build put wake_word and
+     * camera on core 1 under an embassy cooperative executor, so the two
+     * heavy tasks could not starve each other. FreeRTOS is preemptive, so the
+     * same pairing leaves the smaller task unscheduled. Split by measured
+     * load instead: this task (avatar render + LCD blit) owns core 0, which
+     * is light after the wake-word VAD gate (wake_word ~1 % + app_avatar
+     * ~33 % + audio_dbg ~4 % = ~38 %), while core 1 hosts the camera
+     * pipeline (camera p5 + dvp_task p23). Unpinned, it migrates onto core
+     * 1 and the combined ~97 % load starves IDLE1 at boot. */
+    if (xTaskCreatePinnedToCore(avatar_task, "app_avatar", 6144, NULL, 4,
+                               &s_task, 0) != pdPASS) {
         /* No render task: the canvas + shadow are unusable. Free them so a
          * retry can reallocate, and drop the lock so init is idempotent. */
         heap_caps_free(s_frame);
@@ -508,6 +518,25 @@ bool app_avatar_camera_follow(void)
     if (s_lock != NULL) {
         xSemaphoreTake(s_lock, portMAX_DELAY);
         v = s.camera_follow_enabled;
+        xSemaphoreGive(s_lock);
+    }
+    return v;
+}
+
+bool app_avatar_is_awake(void)
+{
+    bool v = false;
+    if (s_lock != NULL) {
+        uint32_t now = now_ms();
+        xSemaphoreTake(s_lock, portMAX_DELAY);
+        /* Raw bot-initiated windows only, checked against their own TTL.
+         * NOT attention_now(): the camera publishes TRACKING / POINT into
+         * perception.attention on its own frames, and attention_now()
+         * returns that first — so gating on it would make the camera stop
+         * itself the instant it locks a face. Only the wake-word / bot
+         * listen + thinking windows open the camera. */
+        v = (s.dec_listen_active && (int32_t)(s.dec_listen_until - now) > 0) ||
+            (s.dec_thinking_active && (int32_t)(s.dec_thinking_until - now) > 0);
         xSemaphoreGive(s_lock);
     }
     return v;

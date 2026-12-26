@@ -151,23 +151,16 @@ static tracker_outcome_t no_motion_outcome(tracker_t *t, uint32_t dt_ms,
     return o;
 }
 
-/* One blob from connected-component labelling. */
-typedef struct {
-    uint16_t sum_x;
-    uint16_t sum_y;
-    uint16_t cell_count;
-} tracker_blob_t;
-
 /* 4-connected CCL via iterative flood-fill; each fired cell is visited
  * exactly once. Stack capacity equals MAX_BLOCKS — the worst-case blob
- * fills the entire grid. Returns the blob count. */
+ * fills the entire grid. Uses the caller's scratch (no large stack
+ * locals: the camera task stack is only 4096 B). Returns the blob count. */
 static int label_blobs(const bool *filtered, uint16_t bx, uint16_t by,
-                       tracker_blob_t *blobs, int max_blobs)
+                       tracker_blob_t *blobs, int max_blobs,
+                       bool *visited, uint16_t *stack_x, uint16_t *stack_y)
 {
-    bool visited[TRACKER_MAX_BLOCKS];
-    uint16_t stack_x[TRACKER_MAX_BLOCKS];
-    uint16_t stack_y[TRACKER_MAX_BLOCKS];
-    memset(visited, 0, sizeof(visited));
+    memset(visited, 0, TRACKER_MAX_BLOCKS * sizeof(*visited));
+
     size_t cols = bx;
     size_t rows = by;
     int count = 0;
@@ -238,7 +231,8 @@ static int cmp_blob_desc(const void *a, const void *b)
 }
 
 tracker_outcome_t tracker_step(tracker_t *t, const uint8_t *frame,
-                               size_t frame_len, uint32_t dt_ms)
+                               size_t frame_len, uint32_t dt_ms,
+                               tracker_scratch_t *scratch)
 {
     tracker_config_t *cfg = &t->config;
     uint16_t bx = clamp_blocks(cfg->blocks_x, TRACKER_MAX_BLOCKS_X);
@@ -255,8 +249,8 @@ tracker_outcome_t tracker_step(tracker_t *t, const uint8_t *frame,
         return o;
     }
 
-    uint8_t curr_grid[TRACKER_MAX_BLOCKS];
-    memset(curr_grid, 0, sizeof(curr_grid));
+    memset(scratch, 0, sizeof(*scratch));
+    uint8_t *curr_grid = scratch->curr_grid;
     tracker_fill_block_luma(frame, frame_len, cfg->frame_width,
                             cfg->frame_height, bx, by, cfg->subsample_step,
                             curr_grid);
@@ -285,7 +279,7 @@ tracker_outcome_t tracker_step(tracker_t *t, const uint8_t *frame,
                                ? 0xFF
                                : (uint8_t)((1u << temporal_window) - 1);
 
-    bool filtered[TRACKER_MAX_BLOCKS];
+    bool *filtered = scratch->filtered;
     uint16_t fired_cells = 0;
     for (uint16_t iy = 0; iy < by; ++iy) {
         for (uint16_t ix = 0; ix < bx; ++ix) {
@@ -321,8 +315,10 @@ tracker_outcome_t tracker_step(tracker_t *t, const uint8_t *frame,
         return o;
     }
 
-    tracker_blob_t blobs[TRACKER_MAX_BLOCKS];
-    int blob_count = label_blobs(filtered, bx, by, blobs, TRACKER_MAX_BLOCKS);
+    tracker_blob_t *blobs = scratch->blobs;
+    int blob_count = label_blobs(filtered, bx, by, blobs, TRACKER_MAX_BLOCKS,
+                                 scratch->visited, scratch->stack_x,
+                                 scratch->stack_y);
 
     /* Retain blobs >= min_blob_cells (drop scatter noise the temporal
      * filter happened to let through). */

@@ -22,6 +22,7 @@ static const char *TAG = "bsp/sensors";
 #define BMI270_CHUNK_BYTES 128
 #define BMI270_CHUNK_COUNT (sizeof(bsp_bmi270_config_blob) / BMI270_CHUNK_BYTES)
 
+#define BMI270_CFG_TIMEOUT_MS 300
 static i2c_master_dev_handle_t s_dev_23;
 static i2c_master_dev_handle_t s_dev_50;
 static i2c_master_dev_handle_t s_dev_68;
@@ -65,6 +66,27 @@ static esp_err_t burst_write(i2c_master_dev_handle_t dev, uint8_t reg,
     buf[0] = reg;
     memcpy(buf + 1, data, len);
     return i2c_master_transmit(dev, buf, len + 1, pdMS_TO_TICKS(100));
+}
+/* Same with an explicit bus-wait timeout. The BMI270 config sequence is
+ * 195 transactions on the shared I2C1 bus during boot; with the display
+ * LED and camera traffic on the same bus, a 100 ms wait makes a chunk
+ * time out and aborts the whole upload. Polling paths keep 100 ms so a
+ * wedged bus is caught quickly. */
+static esp_err_t reg_write_t(i2c_master_dev_handle_t dev, uint8_t reg, uint8_t value,
+                             uint32_t timeout_ms)
+{
+    uint8_t buf[2] = {reg, value};
+    return i2c_master_transmit(dev, buf, sizeof(buf), pdMS_TO_TICKS(timeout_ms));
+}
+
+static esp_err_t burst_write_t(i2c_master_dev_handle_t dev, uint8_t reg,
+                               const uint8_t *data, size_t len, uint32_t timeout_ms)
+{
+    uint8_t buf[BMI270_CHUNK_BYTES + 1];
+    if (len + 1 > sizeof(buf)) return ESP_ERR_INVALID_ARG;
+    buf[0] = reg;
+    memcpy(buf + 1, data, len);
+    return i2c_master_transmit(dev, buf, len + 1, pdMS_TO_TICKS(timeout_ms));
 }
 
 static int16_t le_i16(uint8_t lo, uint8_t hi)
@@ -125,68 +147,92 @@ esp_err_t bsp_sensors_init(void)
 }
 
 /* --- BMI270 init (~1 s): off the boot path -------------------------- */
-esp_err_t bsp_sensors_init_imu(void)
+/* One full config-upload attempt. Returns ESP_OK only when the sensor's
+ * INTERNAL_STATUS settles to 0x01 and the accel/gyro config lands. Keeps
+ * s_imu_dev intact so the caller can retry the same device. */
+static esp_err_t bmi270_config_once(void)
 {
-    if (s_imu_dev == NULL) return ESP_ERR_INVALID_STATE;
     esp_err_t err;
 
     /* 1. Soft reset + settle, disable advanced power save. */
-    err = reg_write(s_imu_dev, 0x7E, 0xB6);
-    if (err != ESP_OK) goto fail;
+    err = reg_write_t(s_imu_dev, 0x7E, 0xB6, BMI270_CFG_TIMEOUT_MS);
+    if (err != ESP_OK) return err;
     vTaskDelay(pdMS_TO_TICKS(5));
-    err = reg_write(s_imu_dev, 0x7C, 0x00);
-    if (err != ESP_OK) goto fail;
+    err = reg_write_t(s_imu_dev, 0x7C, 0x00, BMI270_CFG_TIMEOUT_MS);
+    if (err != ESP_OK) return err;
     vTaskDelay(pdMS_TO_TICKS(5));
 
     /* 2. Upload the 8192-byte Bosch config blob in 128-byte chunks. */
-    err = reg_write(s_imu_dev, 0x59, 0x00);
-    if (err != ESP_OK) goto fail;
+    err = reg_write_t(s_imu_dev, 0x59, 0x00, BMI270_CFG_TIMEOUT_MS);
+    if (err != ESP_OK) return err;
     for (size_t i = 0; i < BMI270_CHUNK_COUNT; ++i) {
         uint16_t word_offset = (uint16_t)(i * (BMI270_CHUNK_BYTES / 2));
-        err = reg_write(s_imu_dev, 0x5B, (uint8_t)(word_offset & 0x0F));
-        if (err != ESP_OK) goto fail;
-        err = reg_write(s_imu_dev, 0x5C, (uint8_t)(word_offset >> 4));
-        if (err != ESP_OK) goto fail;
-        err = burst_write(s_imu_dev, 0x5E,
-                          bsp_bmi270_config_blob + i * BMI270_CHUNK_BYTES,
-                          BMI270_CHUNK_BYTES);
-        if (err != ESP_OK) goto fail;
+        err = reg_write_t(s_imu_dev, 0x5B, (uint8_t)(word_offset & 0x0F),
+                          BMI270_CFG_TIMEOUT_MS);
+        if (err != ESP_OK) return err;
+        err = reg_write_t(s_imu_dev, 0x5C, (uint8_t)(word_offset >> 4),
+                          BMI270_CFG_TIMEOUT_MS);
+        if (err != ESP_OK) return err;
+        err = burst_write_t(s_imu_dev, 0x5E,
+                            bsp_bmi270_config_blob + i * BMI270_CHUNK_BYTES,
+                            BMI270_CHUNK_BYTES, BMI270_CFG_TIMEOUT_MS);
+        if (err != ESP_OK) return err;
         vTaskDelay(pdMS_TO_TICKS(5));
     }
 
-    /* 3. Trigger init, poll INTERNAL_STATUS low nibble == 0x01. */
-    err = reg_write(s_imu_dev, 0x59, 0x01);
-    if (err != ESP_OK) goto fail;
-    bool ok = false;
-    for (int attempt = 0; attempt < 15; ++attempt) {
+    /* 3. Trigger init, poll INTERNAL_STATUS low nibble == 0x01.
+     *
+     * Most contention-sensitive step: the BMI270 applies the blob
+     * asynchronously after the 0x59=0x01 trigger and INTERNAL_STATUS
+     * settles in ~100-300 ms, while this init shares the single I2C1 bus
+     * with the camera SCCB STREAMON + AEC, the display AW9523 and the audio
+     * codec. A long window lets the sensor's internal init land even when a
+     * boot I2C burst delays a status read. */
+    err = reg_write_t(s_imu_dev, 0x59, 0x01, BMI270_CFG_TIMEOUT_MS);
+    if (err != ESP_OK) return err;
+    for (int attempt = 0; attempt < 50; ++attempt) {
         vTaskDelay(pdMS_TO_TICKS(20));
         uint8_t status = 0;
         if (reg_read(s_imu_dev, 0x21, &status, 1) == ESP_OK &&
             (status & 0x0F) == 0x01) {
-            ok = true;
-            break;
+            /* 4. ±4 g accel @100 Hz, ±1000 dps gyro @200 Hz, acc+gyr+temp. */
+            static const uint8_t cfg[][2] = {
+                {0x40, 0xA8}, {0x41, 0x01}, {0x42, 0xE9}, {0x43, 0x01}, {0x7D, 0x0E},
+            };
+            for (size_t i = 0; i < sizeof(cfg) / sizeof(cfg[0]); ++i) {
+                err = reg_write_t(s_imu_dev, cfg[i][0], cfg[i][1],
+                                  BMI270_CFG_TIMEOUT_MS);
+                if (err != ESP_OK) return err;
+            }
+            return ESP_OK;
         }
     }
-    if (!ok) {
-        ESP_LOGW(TAG, "BMI270 init timeout; IMU disabled");
-        s_imu_dev = NULL;
-        return ESP_ERR_TIMEOUT;
-    }
+    return ESP_ERR_TIMEOUT;
+}
 
-    /* 4. ±4 g accel @100 Hz, ±1000 dps gyro @200 Hz, enable acc+gyr+temp. */
-    static const uint8_t cfg[][2] = {
-        {0x40, 0xA8}, {0x41, 0x01}, {0x42, 0xE9}, {0x43, 0x01}, {0x7D, 0x0E},
-    };
-    for (size_t i = 0; i < sizeof(cfg) / sizeof(cfg[0]); ++i) {
-        err = reg_write(s_imu_dev, cfg[i][0], cfg[i][1]);
-        if (err != ESP_OK) goto fail;
-    }
-    s_imu_ready = true;
-    ESP_LOGI(TAG, "BMI270 ready (accel ±4g @100Hz, gyro ±1000dps @200Hz)");
-    return ESP_OK;
+esp_err_t bsp_sensors_init_imu(void)
+{
+    if (s_imu_dev == NULL) return ESP_ERR_INVALID_STATE;
+    if (s_imu_ready) return ESP_OK;
 
-fail:
-    ESP_LOGW(TAG, "BMI270 init failed: %s; IMU disabled", esp_err_to_name(err));
+    /* ~1 s I2C transaction on the shared bus. A transient I2C burst (camera
+     * SCCB, display LED, audio codec during boot) can make INTERNAL_STATUS
+     * miss even though the sensor is healthy, so retry the whole sequence
+     * before giving up — disabling head tracking for a one-off bus collision
+     * is the wrong outcome. s_imu_dev stays valid across attempts. */
+    esp_err_t err = ESP_ERR_TIMEOUT;
+    for (int attempt = 0; attempt < 3; ++attempt) {
+        err = bmi270_config_once();
+        if (err == ESP_OK) {
+            s_imu_ready = true;
+            ESP_LOGI(TAG, "BMI270 ready (accel ±4g @100Hz, gyro ±1000dps @200Hz)%s",
+                     attempt ? " after retry" : "");
+            return ESP_OK;
+        }
+        ESP_LOGW(TAG, "BMI270 init attempt %d: %s", attempt + 1, esp_err_to_name(err));
+        vTaskDelay(pdMS_TO_TICKS(100));
+    }
+    ESP_LOGW(TAG, "BMI270 init failed after retries; IMU disabled");
     s_imu_dev = NULL;
     return err;
 }

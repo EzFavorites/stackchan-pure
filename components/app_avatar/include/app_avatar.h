@@ -150,6 +150,15 @@ bool app_avatar_lcd_enabled(void);
 void app_avatar_set_camera_follow(bool enabled);
 bool app_avatar_camera_follow(void);
 
+/// True while the avatar is in a bot-initiated "awake" window (listen /
+/// thinking). Used by the wake/camera 2选1 gate: the wake-word detector and
+/// the camera-follow pipeline are mutually exclusive, both on core 1, so the
+/// camera may only stream while the bot is awake (a wake word opened a
+/// listen window) and the wake detector pauses while it does. Deliberately
+/// excludes the camera-driven TRACKING / POINT attention kinds so a tracked
+/// face cannot hold the camera on after the listen window closes.
+bool app_avatar_is_awake(void);
+
 void app_avatar_start_listen(uint32_t duration_ms);
 void app_avatar_enter_pairing(uint32_t duration_ms);
 /// True while the pairing window armed by `app_avatar_enter_pairing` is

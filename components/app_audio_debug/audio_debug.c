@@ -178,7 +178,10 @@ esp_err_t app_audio_debug_init(void)
     }
     static char target_copy[64];
     strlcpy(target_copy, cfg.audio_debug_udp_target, sizeof(target_copy));
-    if (xTaskCreate(audio_debug_task, "audio_dbg", 4096, target_copy, 2, &s_task) != pdPASS) {
+    /* WAKE/CAMERA 2选1 (owner): pinned to CPU0. CPU1 runs the wake detector
+     * at idle and the camera + dvp_task ~91 % when woken, so unpinned tasks
+     * landing there would saturate it. CPU0 has 30 %+ headroom. */
+    if (xTaskCreatePinnedToCore(audio_debug_task, "audio_dbg", 4096, target_copy, 2, &s_task, 0) != pdPASS) {
         ESP_LOGW(TAG, "task create failed");
         vStreamBufferDelete(s_stream);
         s_stream = NULL;

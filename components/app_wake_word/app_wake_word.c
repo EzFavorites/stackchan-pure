@@ -80,6 +80,15 @@
  * half a frame period of real time without burning CPU. */
 #define WAKE_POLL_MS 10u
 
+/* VAD threshold (linear RMS, 0..1) on the same mic stream detect() consumes.
+ * wn9 detect() costs ~25 ms per 512-sample chunk; run every 32 ms it burns
+ * ~79 % of one core even in silence and starves IDLE at boot. app_audio_mic_rms()
+ * is the most-recent 528-sample block RMS (~33 ms, refreshed by the audio RX
+ * task), not a sliding window. Measured room noise floor is ~0.001, so 0.005
+ * keeps a 5x noise margin while still catching soft speech onset. A 1-chunk
+ * lag drops only a run of >=2 silent chunks, so a word's onset is never lost. */
+#define WAKE_VAD_RMS_MIN 0.005f
+
 /* Default model when behavior.wake_word_model is empty. */
 typedef struct {
     const esp_wn_iface_t *iface;
@@ -92,8 +101,6 @@ typedef struct {
     uint32_t next_fire_ms;
     uint32_t channel_verified;
     uint32_t gated;
-    uint32_t detect_chunks;
-    uint64_t detect_us;
 } wake_state_t;
 
 static wake_state_t s_wake EXT_RAM_BSS_ATTR = {0};
@@ -104,6 +111,8 @@ static wake_state_t s_wake EXT_RAM_BSS_ATTR = {0};
  * normal .bss and out of s_wake. */
 static portMUX_TYPE s_ring_lock = portMUX_INITIALIZER_UNLOCKED;
 static TaskHandle_t s_task;
+
+static uint32_t s_silent_runs;
 
 static uint32_t now_ms(void)
 {
@@ -138,15 +147,39 @@ static void on_frame(const int16_t *samples, size_t count, void *ctx)
 static void on_chunk(int16_t *chunk, void *ctx)
 {
     wake_state_t *w = (wake_state_t *)ctx;
-    uint32_t t0 = now_ms();
+    /* WAKE/CAMERA 2选1 (owner): while the bot is awake (a wake word opened
+     * a listen window, or the bot is thinking) the camera-follow pipeline
+     * owns core 1 and detect() is paused. `running` stays true so detection
+     * resumes the moment the window closes; the framer keeps producing
+     * chunks but they are dropped here, so no stale audio is ever stitched.
+     * The VAD gate below stays: at idle (camera off) detect() still runs at
+     * full rate during real speech and only skips sustained silence. */
+    if (app_avatar_is_awake()) {
+        s_silent_runs = 0;
+        return;
+    }
+    /* VAD gate: skip detect() on sustained silence. wn9 detect() costs
+     * ~25 ms per 512-sample chunk; running it 31.25x/s in silence burns
+     * ~79 % of one core and starves IDLE at boot. RMS is the latest 528-
+     * sample block from the audio RX task (≈ aligned to this chunk, ~1 ms
+     * skew), so it tracks a chunk's level closely. A 1-chunk lag keeps the
+     * opening chunk of a real wake word: only a run of >=2 silent chunks
+     * is dropped, so a word starting from silence still reaches the model. */
+    if (app_audio_mic_rms() < WAKE_VAD_RMS_MIN) {
+        if (++s_silent_runs < 2) {
+            /* First silent chunk: still detect so the word's onset is seen. */
+        } else {
+            return;
+        }
+    } else {
+        s_silent_runs = 0;
+    }
     wakenet_state_t r = w->iface->detect(w->model, chunk);
-    w->detect_us += now_ms() - t0;
-    w->detect_chunks++;
     if (r == WAKENET_CHANNEL_VERIFIED) {
         w->channel_verified++;
     } else if (r == WAKENET_DETECTED) {
         w->detected = true;
-        ESP_LOGI(TAG, "DETECTED (chunks=%u)", w->detect_chunks);
+        ESP_LOGI(TAG, "DETECTED (chunks=%u)", w->channel_verified);
     }
 }
 
@@ -171,6 +204,7 @@ static void drain_ring(wake_state_t *w)
 static void wake_task(void *arg)
 {
     wake_state_t *w = (wake_state_t *)arg;
+
     for (;;) {
         vTaskDelay(pdMS_TO_TICKS(WAKE_POLL_MS));
         if (!w->running) continue;
@@ -249,7 +283,14 @@ esp_err_t app_wake_word_init(void)
     }
     wake_ring_init(&s_wake.ring, s_wake.ring_buf,
                    sizeof(s_wake.ring_buf) / sizeof(int16_t));
-    if (xTaskCreate(wake_task, "wake_word", 4096, &s_wake, 4, &s_task) != pdPASS) {
+    /* WAKE/CAMERA 2选1 (owner): wake and camera are mutually exclusive and
+     * both live on core 1. At idle the camera is stopped and wake_word owns
+     * core 1 (wake_word ~59 %); when the bot is woken the camera-follow
+     * pipeline takes over core 1 (camera + dvp_task ~91 %) and detect() is
+     * paused by the on_chunk awake gate, so the two never coexist on core 1.
+     * Core 0 then only carries app_avatar (~36 %) + sensors (~3 %). */
+    if (xTaskCreatePinnedToCore(wake_task, "wake_word", 4096, &s_wake, 4,
+                                &s_task, 1) != pdPASS) {
         ESP_LOGW(TAG, "task create failed; idle");
         return ESP_OK;
     }
