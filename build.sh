@@ -182,7 +182,8 @@ fi
 if [ "$COMPILES" = 1 ]; then
     # reconfigure (may re-extract managed_components/) -> apply the patch ->
     # run the requested idf.py actions. The patch script verifies its target
-    # by content hash and is a no-op when already applied, so this is safe
+    # by content hash: pristine -> apply, already patched -> no-op, anything
+    # else (stale tree / drifted patch) -> hard-fail (exit 1), so this is safe
     # for `build`, `flash`, and `build flash` alike. The explicit reconfigure
     # also guarantees the later `flash` sees no pending reconfigure that could
     # re-extract the pristine component.

@@ -390,6 +390,7 @@ int bsp_camera_last_errno(void)
 
 esp_err_t bsp_camera_stop_streaming(void)
 {
+    s_last_errno = 0;
     if (s_fd < 0) {
         return ESP_ERR_INVALID_STATE;
     }
@@ -412,6 +413,7 @@ esp_err_t bsp_camera_stop_streaming(void)
 
 esp_err_t bsp_camera_start_streaming(void)
 {
+    s_last_errno = 0;
     if (s_fd < 0) {
         return ESP_ERR_INVALID_STATE;
     }
@@ -432,7 +434,9 @@ esp_err_t bsp_camera_start_streaming(void)
         buf.memory = V4L2_MEMORY_MMAP;
         buf.index = (uint32_t)i;
         if (ioctl(s_fd, VIDIOC_QBUF, &buf) != 0) {
+            s_last_errno = errno;
             ESP_LOGW(TAG, "re-QBUF %d failed: errno=%d", i, errno);
+            return ESP_FAIL;
         }
     }
     if (ioctl(s_fd, VIDIOC_STREAMON, &type) != 0) {

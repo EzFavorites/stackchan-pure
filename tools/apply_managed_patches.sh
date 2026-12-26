@@ -22,6 +22,14 @@ set -euo pipefail
 PATCH_FILE="${PWD}/patches/esp_cam_sensor-2.4.0-dvp.patch"
 COMPONENT_DIR="${PWD}/managed_components/espressif__esp_cam_sensor"
 TARGET="${COMPONENT_DIR}/src/driver_dvp/esp_cam_ctlr_dvp_cam.c"
+# Both hashes are pinned on purpose: any legitimate change to the patch or the
+# component version MUST update them (otherwise the build hard-fails loudly).
+# Recompute after editing patches/esp_cam_sensor-2.4.0-dvp.patch:
+#   pristine=$(find .idf_components -name esp_cam_ctlr_dvp_cam.c | head -1)
+#   md5sum "$pristine"
+#   tmp=$(mktemp -d); cp -r .idf_components/*/espressif__esp_cam_sensor_*/* "$tmp"/
+#   patch -p1 -d "$tmp" < patches/esp_cam_sensor-2.4.0-dvp.patch
+#   md5sum "$tmp/src/driver_dvp/esp_cam_ctlr_dvp_cam.c"
 PRISTINE_MD5="e9c94cece040855016e6af9fca67ac23"
 PATCHED_MD5="5099394604dcaf86e37a800c954ced45"
 
