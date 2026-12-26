@@ -278,6 +278,11 @@ esp_err_t bsp_camera_stop_streaming(void);
 /// retry capture; re-queue all non-held buffers then STREAMON.
 esp_err_t bsp_camera_start_streaming(void);
 
+/// errno from the most recent failed `bsp_camera_start_streaming()` or
+/// `bsp_camera_stop_streaming()` call (VIDIOC_STREAMON/STREAMOFF failure).
+/// Returns 0 if no failure has been recorded.
+int bsp_camera_last_errno(void);
+
 
 /* ------------------------------------------------------------------ */
 /* Sensors                                                             */

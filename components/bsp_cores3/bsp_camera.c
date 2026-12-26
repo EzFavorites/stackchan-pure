@@ -58,6 +58,7 @@ static bool s_streaming;
 static uint16_t s_width;
 static uint16_t s_height;
 static uint32_t s_pixfmt;
+static int s_last_errno;    /* errno of the most recent start/stop failure */
 
 bool bsp_camera_ready(void)
 {
@@ -379,6 +380,14 @@ bool bsp_camera_streaming(void)
     return s_streaming;
 }
 
+/* errno of the most recent start/stop failure, so the caller (app_camera's
+ * restart backoff log) can tell QBUF from STREAMON from an alloc failure. */
+int bsp_camera_last_errno(void)
+{
+    return s_last_errno;
+}
+
+
 esp_err_t bsp_camera_stop_streaming(void)
 {
     if (s_fd < 0) {
@@ -389,6 +398,7 @@ esp_err_t bsp_camera_stop_streaming(void)
     }
     int type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
     if (ioctl(s_fd, VIDIOC_STREAMOFF, &type) != 0) {
+        s_last_errno = errno;
         ESP_LOGW(TAG, "VIDIOC_STREAMOFF failed: errno=%d", errno);
         return ESP_FAIL;
     }
@@ -426,6 +436,7 @@ esp_err_t bsp_camera_start_streaming(void)
         }
     }
     if (ioctl(s_fd, VIDIOC_STREAMON, &type) != 0) {
+        s_last_errno = errno;
         ESP_LOGW(TAG, "re-STREAMON failed: errno=%d", errno);
         return ESP_FAIL;
     }

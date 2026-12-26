@@ -267,8 +267,10 @@ static void camera_task(void *arg)
                 if (s_start_fails >= CAM_START_FAIL_MAX) {
                     s_start_fails = 0;
                     s_stream_stopped_until = now + CAM_START_BACKOFF_MS;
-                    HW_LOGW("camera", "start stream failed x%u -> backoff %u ms",
-                            (unsigned)CAM_START_FAIL_MAX, (unsigned)CAM_START_BACKOFF_MS);
+                    int start_errno = bsp_camera_last_errno();
+                    HW_LOGW("camera", "start stream failed x%u (errno=%d) -> backoff %u ms",
+                            (unsigned)CAM_START_FAIL_MAX, start_errno,
+                            (unsigned)CAM_START_BACKOFF_MS);
                 }
                 vTaskDelay(pdMS_TO_TICKS(CAM_IDLE_POLL_MS));
                 continue;
