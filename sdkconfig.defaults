@@ -80,15 +80,18 @@ CONFIG_SR_WN_WN9_XIAOTEXIAOTE_TTS2=y
 CONFIG_CAMERA_GC0308=y
 CONFIG_CAMERA_GC0308_DVP_RGB565_BE_320X240_20FPS=y
 CONFIG_CAMERA_GC0308_DVP_DEFAULT_FMT_RGB565_BE_320X240_20FPS=y
-# DVP DMA receive buffer: 16 KiB config -> hsize=7680, dma_buffer=15360 B.
+# DVP DMA receive buffer: 8 KiB config -> hsize=3840, dma_buffer=7680 B.
 # The driver allocates this as ONE contiguous internal-DMA block and
 # re-creates the whole controller on every STREAMOFF/STREAMON (the 2选1
-# camera stop/start cycle). The internal heap's largest free DMA block is
-# ~27.6 KiB (fragmented), so the 32 KiB default -> 30720 B fails on re-arm
-# and the camera cannot restart after a listen window. 16 KiB halves the
-# block to 15360 B, fits with 12 KiB margin, and doubles the DMA interrupt
-# rate to 20 events/frame (still 20 FPS, ISR copies 7.5 KiB per event).
-CONFIG_CAM_CTRL_DVP_DMA_BUFFER_SIZE=16384
+# camera stop/start cycle). The internal heap only has ~16-17 KiB free at
+# boot-complete, and that pool fragments further under BLE + wakenet + sockets,
+# so the Kconfig default 32 KiB -> 30720 B, and even 16 KiB -> 15360 B, both
+# fail on re-arm (errno=12) and the camera cannot restart after a listen
+# window. 8 KiB (the Kconfig minimum) needs 7680 B, leaving ~9 KiB margin
+# against the fragmented pool. The cost is the DMA interrupt rate: 40
+# half-events/frame (still 20 FPS; the ISR copies 3.75 KiB per event and the
+# dvp_task, pinned to CPU1 at configMAX_PRIORITIES-2, absorbs that easily).
+CONFIG_CAM_CTRL_DVP_DMA_BUFFER_SIZE=8192
 # CONFIG_CAMERA_GC0308_DVP_YUV422_YUYV_640X480_16FPS is not set
 # CONFIG_CAMERA_GC0308_DVP_YUV422_320X240_20FPS is not set
 # --- BLE (NimBLE) ---

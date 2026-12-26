@@ -103,7 +103,15 @@ static uint32_t s_stats_frame;
 #define CAM_STOP_ON_FAIL 2          /* consecutive fetch fails before we stop */
 #define CAM_STOP_BACKOFF_MS 3000u   /* how long to keep a fail-stopped stream off */
 #define CAM_IDLE_POLL_MS 250u       /* poll period while the stream is stopped */
+/* Start-fail hardening: when bsp_camera_start_streaming() fails (e.g.
+ * DVP internal-DMA memory allocation fail under heavy fragmentation),
+ * do not spin every 250 ms forever. After CAM_START_FAIL_MAX attempts,
+ * back off for CAM_START_BACKOFF_MS before trying again. */
+#define CAM_START_FAIL_MAX 3u       /* consecutive start attempts before backoff */
+#define CAM_START_BACKOFF_MS 8000u  /* park window when start keeps failing */
 static uint32_t s_consec_fails;
+static uint32_t s_start_fails;      /* consecutive bsp_camera_start_streaming() fails */
+static bool s_want_prev;            /* previous loop iteration's consumer gate */
 static uint32_t s_stream_stopped_until;  /* esp_timer ms; 0 = no backoff pending */
 
 static void save_capture(const uint8_t *data, size_t len)
@@ -235,21 +243,39 @@ static void camera_task(void *arg)
                 bsp_camera_stop_streaming();
             }
             s_consec_fails = 0;
+            s_start_fails = 0;
+            s_want_prev = false;
             vTaskDelay(pdMS_TO_TICKS(CAM_IDLE_POLL_MS));
             continue;
+        }
+        /* Reset start backoff when a consumer JUST appeared (user pressed
+         * button to switch to preview, or bot woke up and wants follow). */
+        if (!s_want_prev) {
+            s_want_prev = true;
+            s_start_fails = 0;
+            s_stream_stopped_until = 0;
         }
         if (!bsp_camera_streaming()) {
             uint32_t now = now_ms_cam();
             if (s_stream_stopped_until != 0 && now < s_stream_stopped_until) {
-                /* still inside a fail-stopped backoff window */
+                /* still inside a fail-stopped / start-failed backoff window */
                 vTaskDelay(pdMS_TO_TICKS(CAM_IDLE_POLL_MS));
                 continue;
             }
             if (bsp_camera_start_streaming() != ESP_OK) {
+                s_start_fails++;
+                if (s_start_fails >= CAM_START_FAIL_MAX) {
+                    s_start_fails = 0;
+                    s_stream_stopped_until = now + CAM_START_BACKOFF_MS;
+                    HW_LOGW("camera", "start stream failed x%u -> backoff %u ms",
+                            (unsigned)CAM_START_FAIL_MAX, (unsigned)CAM_START_BACKOFF_MS);
+                }
                 vTaskDelay(pdMS_TO_TICKS(CAM_IDLE_POLL_MS));
                 continue;
             }
             s_consec_fails = 0;
+            s_start_fails = 0;
+            s_stream_stopped_until = 0;
         }
         t_fetch0 = esp_timer_get_time();
         esp_err_t err = bsp_camera_fetch(&data, &len, &w, &h, &fmt);
