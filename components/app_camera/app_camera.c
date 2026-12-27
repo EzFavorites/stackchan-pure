@@ -10,10 +10,13 @@
  *     are blitted to the LCD as-is (the avatar task skips its own face
  *     blit in camera mode). Tracking/preview never gate capture.
  *
- * The stream runs continuously (20 FPS) so captures are prompt, matching
- * upstream xiaozhi/StackChan and the Rust task. Frames are zero-copy
- * end-to-end: the panel blit memcpys the camera's big-endian bytes
- * straight into its band buffer (no PSRAM intermediate).
+ * The DVP stream runs continuously at the sensor's fixed 20 FPS so captures
+ * are prompt, matching upstream xiaozhi/StackChan and the Rust task, but the
+ * per-frame consumers (preview blit / luma stats / tracker / cascade /
+ * perception publish) are paced to 15 FPS by camera_pace.h: a frame that
+ * arrives before its slot is still fetched and released, so the driver queue
+ * keeps cycling at sensor rate while only ~15 frames per second are read out
+ * of PSRAM and pushed to the panel.
  */
 
 #include "app_camera.h"
@@ -25,6 +28,7 @@
 #include "bsp_cores3.h"
 #include "bsp_sd.h"
 #include "camera_frame.h"
+#include "camera_pace.h"
 #include "tracker_cascade.h"
 #include "tracker_engage.h"
 #include "tracker_latch.h"
@@ -76,18 +80,24 @@ static tracker_cascade_scratch_t *s_cascade_scratch;
 static tracker_scratch_t *s_tracker_scratch;
 
 /* HW trace: per-segment frame-loop timings (esp_timer µs, sums+maxes,
- * one [hw]camera line every 32 frames). Segments: fetch (incl. the DQBUF
- * wait), blit, track (tracker+cascade+head pose), pub (engage+perception
- * publish), interval (frame start to frame start). ~100 B internal .bss. */
+ * one [hw]camera line every 32 PROCESSED frames). Segments: fetch (incl. the
+ * DQBUF wait, taken on every arrival at sensor rate), blit, track
+ * (tracker+cascade+head pose), pub (engage+perception publish), interval
+ * (start-to-start of consecutive frames that passed the 15 FPS pace gate, so
+ * its mean is ~67 ms, not the ~50 ms arrival period). `skips` counts the
+ * arrivals released without consumer work. ~100 B internal .bss. */
 static struct {
     int64_t fetch_sum, fetch_max;
     int64_t blit_sum, blit_max;
     int64_t track_sum, track_max;
     int64_t pub_sum, pub_max;
     int64_t int_sum, int_max;
-    uint32_t n, fails;
+    uint32_t n, fails, skips;
 } s_perf;
 static int64_t s_prev_frame_us;
+/* Consumer pacing schedule slot (see camera_pace.h): the earliest
+ * esp_timer-ms at which the next frame may drive the consumers. */
+static uint32_t s_pace_slot_ms = CAMERA_PACE_NO_SLOT;
 
 /* Luma stats cadence: log the first frame and then every N frames, to
  * separate a dark/grey sensor-AEC defect (tight, low luma) from a blit
@@ -216,12 +226,6 @@ static void camera_task(void *arg)
         int64_t t_track0 = t_frame, t_track1;
         int64_t t_pub0, t_pub1;
         bool released = false;
-        if (s_prev_frame_us != 0) {
-            int64_t dt = t_frame - s_prev_frame_us;
-            s_perf.int_sum += dt;
-            if (dt > s_perf.int_max) s_perf.int_max = dt;
-        }
-        s_prev_frame_us = t_frame;
         /* Drag-dead gating: only run the DVP while a consumer wants frames
          * (preview blit, follow/tracking, or a pending capture). With no
          * consumer, stop the stream and poll lightly — a truncated sensor
@@ -280,6 +284,7 @@ static void camera_task(void *arg)
             s_consec_fails = 0;
             s_start_fails = 0;
             s_want_prev = false;
+            s_prev_frame_us = 0; /* the idle poll gap is not a frame interval */
             vTaskDelay(pdMS_TO_TICKS(CAM_IDLE_POLL_MS));
             continue;
         }
@@ -294,6 +299,7 @@ static void camera_task(void *arg)
             uint32_t now = now_ms_cam();
             if (s_stream_stopped_until != 0 && now < s_stream_stopped_until) {
                 /* still inside a fail-stopped / start-failed backoff window */
+                s_prev_frame_us = 0;
                 vTaskDelay(pdMS_TO_TICKS(CAM_IDLE_POLL_MS));
                 continue;
             }
@@ -307,6 +313,7 @@ static void camera_task(void *arg)
                             (unsigned)CAM_START_FAIL_MAX, start_errno,
                             (unsigned)CAM_START_BACKOFF_MS);
                 }
+                s_prev_frame_us = 0;
                 vTaskDelay(pdMS_TO_TICKS(CAM_IDLE_POLL_MS));
                 continue;
             }
@@ -362,10 +369,36 @@ static void camera_task(void *arg)
                         (unsigned)s_perf.fails,
                         short_frame ? " (truncated)" : "");
             }
+            s_prev_frame_us = 0;
             vTaskDelay(pdMS_TO_TICKS(CAM_IDLE_POLL_MS));
             continue;
         }
         s_consec_fails = 0;
+        /* Consumer pacing (owner-approved 15 FPS cap): the DVP keeps
+         * producing at the sensor's fixed 20 FPS format; only the frame's
+         * consumers (luma stats / preview blit / tracker / cascade /
+         * perception publish) are throttled. An early frame is still fetched
+         * and released above/below so the driver queue keeps cycling and the
+         * fetch timing stays representative. A pending capture is never
+         * denied: it passes `force` and takes the next fetched frame
+         * immediately, while still consuming its slot so the cap holds.
+         * The gate sits after the fetch-verdict reset so a bad frame never
+         * burns a slot. */
+        camera_pace_t pace = camera_frame_pace(now_ms_cam(), s_pace_slot_ms,
+                                               CAMERA_PACE_MIN_INTERVAL_MS,
+                                               s_capture_pending);
+        s_pace_slot_ms = pace.slot;
+        if (!pace.process) {
+            s_perf.skips++;
+            bsp_camera_release();
+            continue;
+        }
+        if (s_prev_frame_us != 0) {
+            int64_t dt = t_frame - s_prev_frame_us;
+            s_perf.int_sum += dt;
+            if (dt > s_perf.int_max) s_perf.int_max = dt;
+        }
+        s_prev_frame_us = t_frame;
         /* Luma stats: first frame + every CAM_STATS_EVERY frames. Splits a
          * sensor-AEC dark/grey preview (low, tight luma) from a blit bug. */
         if (++s_stats_frame == 1 || (s_stats_frame % CAM_STATS_EVERY) == 0) {
@@ -545,7 +578,7 @@ static void camera_task(void *arg)
         if (++s_perf.n >= 32) {
             HW_LOGI("camera",
                     "f32 int=%lu/%lu fetch=%lu/%lu blit=%lu/%lu"
-                    " track=%lu/%lu pub=%lu/%lu fails=%lu hwm=%u",
+                    " track=%lu/%lu pub=%lu/%lu fails=%lu skip=%lu hwm=%u",
                     (unsigned long)(s_perf.int_sum / s_perf.n),
                     (unsigned long)s_perf.int_max,
                     (unsigned long)(s_perf.fetch_sum / s_perf.n),
@@ -557,8 +590,10 @@ static void camera_task(void *arg)
                     (unsigned long)(s_perf.pub_sum / s_perf.n),
                     (unsigned long)s_perf.pub_max,
                     (unsigned long)s_perf.fails,
+                    (unsigned long)s_perf.skips,
                     (unsigned)uxTaskGetStackHighWaterMark(s_task));
             s_perf.n = 0;
+            s_perf.skips = 0;
             s_perf.fetch_sum = s_perf.fetch_max = 0;
             s_perf.blit_sum = s_perf.blit_max = 0;
             s_perf.track_sum = s_perf.track_max = 0;

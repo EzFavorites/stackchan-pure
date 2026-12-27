@@ -383,6 +383,12 @@ big-endian); each capture overwrites the previous file. Returns
 and stalls render for ~200 ms during the SPI burst. Mirrored on
 the BLE view service (`8a1c0042-…`).
 
+Capture is exempt from the preview/tracker consumer pacing: the
+DVP stream keeps running at the sensor's fixed 20 FPS and a pending
+capture takes the next completed frame immediately (`camera_pace`
+`force`), so the SD write adds no extra latency beyond the frame
+period.
+
 Decode example (Python):
 
 ```python

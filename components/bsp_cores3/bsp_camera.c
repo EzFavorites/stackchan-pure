@@ -29,6 +29,12 @@
  * SCCB rides the existing I2C1 bus; the sensor self-clocks at 20 MHz from an
  * on-board oscillator so XCLK/RESET/PWDN are not GPIO-routed (xiaozhi pins:
  * CAMERA_PIN_XCLK/RESET/PWDN = GPIO_NUM_NC, SIOD/SIOC share the I2C bus).
+ *
+ * The DVP stream itself stays at this fixed 20 FPS; app_camera paces the
+ * frame consumers (preview blit / tracker / cascade / perception) to 15 FPS
+ * in software (camera_pace.h) so the readout + panel + tracker load is
+ * capped while the driver queue keeps cycling at sensor rate. The sensor
+ * has no fps set_para, so this is the only load cap available.
  */
 
 #define TAG "bsp/camera"

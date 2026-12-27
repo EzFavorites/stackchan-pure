@@ -1,4 +1,5 @@
 #include "camera_frame.h"
+#include "camera_pace.h"
 
 #include <stdio.h>
 #include <stdint.h>
@@ -171,6 +172,88 @@ static void test_stats_null_safe(void)
     camera_frame_stats(NULL, 0, NULL); /* must not crash */
 }
 
+static void test_pace_first_frame_due(void)
+{
+    /* No slot recorded yet: the very first frame is always processed and
+     * records the schedule at `now`. */
+    camera_pace_t p = camera_frame_pace(1234, CAMERA_PACE_NO_SLOT,
+                                        CAMERA_PACE_MIN_INTERVAL_MS, false);
+    check(p.process, "pace: first frame (no slot) is processed");
+    check(p.slot == 1234, "pace: first frame records slot at now");
+}
+
+static void test_pace_in_window_skip(void)
+{
+    /* now - slot < interval: the frame is not due and must not move the
+     * schedule. */
+    camera_pace_t p = camera_frame_pace(100, 50, 67, false);
+    check(!p.process, "pace: in-window frame is skipped");
+    check(p.slot == 50, "pace: skipped frame leaves the slot untouched");
+}
+
+static void test_pace_at_window_process(void)
+{
+    /* now - slot == interval: due. Slot advances by exactly one interval. */
+    camera_pace_t p = camera_frame_pace(117, 50, 67, false);
+    check(p.process, "pace: at-window frame is processed");
+    check(p.slot == 117, "pace: at-window slot = slot + interval (117)");
+}
+
+static void test_pace_force_consumes_slot(void)
+{
+    /* A pending capture forces the frame through, and it still consumes a
+     * slot (so the ~15 FPS cap holds around captures). */
+    camera_pace_t p = camera_frame_pace(60, 50, 67, true);
+    check(p.process, "pace: forced (capture) frame is processed in-window");
+    check(p.slot == 117, "pace: forced frame still advances the slot");
+}
+
+static void test_pace_resync_no_burst(void)
+{
+    /* Stream stopped for 5000 ms after a slot at 67: a restarted frame at
+     * 5000 is processed but the slot resyncs to now, not to 67+67, so the
+     * next arrivals follow the normal schedule instead of bursting at full
+     * sensor rate. */
+    camera_pace_t p = camera_frame_pace(5000, 67, 67, false);
+    check(p.process, "pace: long-gap frame is processed");
+    check(p.slot == 5000, "pace: long gap resyncs slot to now (no credit)");
+    camera_pace_t q = camera_frame_pace(5050, p.slot, 67, false);
+    check(!q.process, "pace: frame 50 ms after resync is skipped");
+}
+
+static void test_pace_wraparound(void)
+{
+    /* uint32 millisecond rollover: slot just before the wrap, now just
+     * after. elapsed = (uint32)(0x10 - 0xFFFFFFF0) = 0x20 = 32 < 67 -> not
+     * due. The naive signed comparison would misread this. */
+    camera_pace_t p = camera_frame_pace(0x00000010u, 0xFFFFFFF0u, 67, false);
+    check(!p.process, "pace: wrap in-window is skipped");
+    check(p.slot == 0xFFFFFFF0u, "pace: wrap skip leaves slot");
+
+    /* Same wrap but a wider gap: elapsed = 0x60 = 96 >= 67 -> due, and the
+     * slot advances past the wrap correctly. */
+    camera_pace_t q = camera_frame_pace(0x00000040u, 0xFFFFFFF0u, 67, false);
+    check(q.process, "pace: wrap past-interval is processed");
+    check(q.slot == 0x00000033u, "pace: wrap slot advances past rollover");
+}
+
+static void test_pace_steady_state_15fps(void)
+{
+    /* Simulate the real 20 FPS sensor (50 ms arrivals) for 1000 ms with the
+     * 67 ms interval and count processed frames. The algorithm's purpose is
+     * exactly 15 per second (746/1000 over a full window; 15 per any whole
+     * second from steady state). */
+    uint32_t slot = CAMERA_PACE_NO_SLOT;
+    unsigned processed = 0;
+    for (uint32_t t = 0; t < 1000; t += 50) {
+        camera_pace_t p = camera_frame_pace(t, slot,
+                                            CAMERA_PACE_MIN_INTERVAL_MS, false);
+        slot = p.slot;
+        if (p.process) processed++;
+    }
+    check(processed == 15u, "pace: 15 processed frames per 1000 ms");
+}
+
 int main(void)
 {
     printf("camera_frame host tests\n");
@@ -183,6 +266,13 @@ int main(void)
     test_stats_dark_vs_bright();
     test_stats_null_safe();
     test_classify();
+    test_pace_first_frame_due();
+    test_pace_in_window_skip();
+    test_pace_at_window_process();
+    test_pace_force_consumes_slot();
+    test_pace_resync_no_burst();
+    test_pace_wraparound();
+    test_pace_steady_state_15fps();
     if (failures == 0) {
         printf("PASS: all camera_frame tests\n");
         return 0;

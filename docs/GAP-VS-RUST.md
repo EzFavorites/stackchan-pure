@@ -388,7 +388,10 @@ Rust 的完整功能面还缺 3 大类：
     → `STREAMON`；`bsp_camera_fetch/release` 零拷贝借出/回收帧；`VIDIOC_S_DQBUF_TIMEOUT`
     1 s 防止传感器卡死；校验协商格式不符则标记不可用。
   - `app_camera`（应用层）：`camera_frame_be_to_native` 纯算法（RGB565 BE→面板 native
-    uint16，主机测试）；任务 20 FPS 常驻拉帧，`app_avatar_camera_mode()` 时转换并
+    uint16，主机测试）；DVP 20 FPS 常驻取帧（传感器格式固定无 fps set_para），消费端
+    （预览 blit / luma stats / tracker / cascade / publish）由 `camera_pace.{c,h}`
+    节流到 15 FPS（`frame_ms = ceil(1000/15) = 67 ms`，早到帧仍 fetch+release 保持
+    驱动队列流转，capture 不被节流），`app_avatar_camera_mode()` 时转换并
     `bsp_display_blit` 预览，`app_camera_request_capture()` 时把下一帧写
     `/sd/CAPTURE.565`；初始化失败非致命（仅日志）。
   - 路由/联动：`POST /camera/capture` → `app_camera_request_capture()`（202 同 Rust）；
@@ -758,7 +761,7 @@ provisioning commit（2026-12-24，主机端构建验证完成，待设备验证
     提前到 cascade 门之后（帧在 tracker_step / scan_begin 后不再被读，
     slice 只读 scratch），在 head/avatar 锁阻塞之前归还 DVP 缓冲。
     新增每 32 帧 `[hw]camera f32 ...`（interval/fetch/blit/track/pub
-    均 + max，fails）。
+    均 + max，fails；15 FPS 消费节流后 interval 均值≈67 ms、skip>0）。
   - `app_camera/CMakeLists.txt` +`app_trace`。
   - `tests/test_camera_frame.c` 新增“swap∘be_to_native == 原字节”恒等
     测试（证明直推 BE 帧与旧路径网线像素一致）。
