@@ -130,7 +130,32 @@ echo "== led/settings (new behavior controls) =="
     "$FIRMWARE_DIR/components/app_avatar/led_ring.c" \
     -lm -o "$OUT_DIR/test_led_settings"
 "$OUT_DIR/test_led_settings"
-echo "== head_planner (jerk-limited S-curve + idle drift) =="
+
+echo "== core settings gate (B4: app_core_init/apply_settings servo gate) =="
+"$CC" -std=c11 -O2 -Wall -Wextra \
+    -I"$TESTS_DIR/host_stubs_core" \
+    -I"$TESTS_DIR/host_stubs" \
+    -I"$FIRMWARE_DIR/managed_components/espressif__cjson/cJSON" \
+    -I"$FIRMWARE_DIR/components/app_core/include" \
+    -I"$FIRMWARE_DIR/components/app_audio/include" \
+    -I"$FIRMWARE_DIR/components/app_avatar/include" \
+    -I"$FIRMWARE_DIR/components/app_boot/include" \
+    -I"$FIRMWARE_DIR/components/app_ota/include" \
+    -I"$FIRMWARE_DIR/components/app_head/include" \
+    -I"$FIRMWARE_DIR/components/app_health/include" \
+    -I"$FIRMWARE_DIR/components/app_runtime/include" \
+    -I"$FIRMWARE_DIR/components/app_sensors/include" \
+    -I"$FIRMWARE_DIR/components/app_settings/include" \
+    -I"$FIRMWARE_DIR/components/app_sidecar/include" \
+    -I"$FIRMWARE_DIR/components/app_time/include" \
+    -I"$FIRMWARE_DIR/components/bsp_cores3/include" \
+    "$TESTS_DIR/test_core_gate.c" \
+    "$FIRMWARE_DIR/components/app_core/app_core.c" \
+    "$FIRMWARE_DIR/managed_components/espressif__cjson/cJSON/cJSON.c" \
+    -lm -o "$OUT_DIR/test_core_gate"
+"$OUT_DIR/test_core_gate"
+
+echo "== head_planner (jerk-limited S-curve) =="
 "$CC" -std=c11 -O2 -Wall -Wextra \
     -I"$FIRMWARE_DIR/components/app_head/include" \
     "$TESTS_DIR/test_head_planner.c" \

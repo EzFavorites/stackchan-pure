@@ -335,12 +335,16 @@ esp_err_t app_settings_init(void)
 
     /* A transient SD mount/read failure at boot must not permanently disable
      * the head: retry the read a few times before declaring the settings
-     * unreadable. A genuinely absent card still fails fast (the mount call
-     * returns without success each attempt) and the boot fail-safe then runs. */
+     * unreadable. A mounted-but-missing config file returns ESP_ERR_NOT_FOUND
+     * and breaks immediately (no point retrying); only the mount failure
+     * retries. */
     esp_err_t rerr = ESP_FAIL;
+    int attempts = 0;
     for (int attempt = 0; attempt < SETTINGS_READ_RETRIES; ++attempt) {
         rerr = bsp_sd_read_text(BSP_SD_CONFIG_PATH, text, RON_BUF_SIZE, NULL);
         if (rerr == ESP_OK) break;
+        attempts = attempt + 1;
+        if (rerr == ESP_ERR_NOT_FOUND) break;
         if (attempt + 1 < SETTINGS_READ_RETRIES) {
             vTaskDelay(pdMS_TO_TICKS(SETTINGS_RETRY_DELAY_MS));
         }
@@ -352,7 +356,7 @@ esp_err_t app_settings_init(void)
         s_loaded = true;
     } else {
         ESP_LOGW(TAG, "%s unavailable after %d attempt(s); using defaults",
-                 BSP_SD_CONFIG_PATH, SETTINGS_READ_RETRIES);
+                 BSP_SD_CONFIG_PATH, attempts);
         s_loaded = false;
     }
     free(text);
