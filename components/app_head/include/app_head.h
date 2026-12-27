@@ -23,9 +23,9 @@ void app_head_look_at(float pan_deg, float tilt_deg, uint32_t hold_ms);
 void app_head_set_target(float pan_deg, float tilt_deg);
 
 /// Dance-player override: while `active`, the dance pose drives the head and
-/// takes priority over the hold/idle target.
+/// takes priority over the held goal.
 /// Tracker-pose override: while `active`, the camera-tracker target drives
-/// the head, taking priority over hold/idle but below the dance player.
+/// the head, taking priority over the held goal but below the dance player.
 /// Cleared automatically when tracking is released (see app_camera).
 void app_head_set_track_pose(bool active, float pan_deg, float tilt_deg);
 

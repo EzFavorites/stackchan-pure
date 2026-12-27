@@ -6,7 +6,18 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#define BSP_PY32_LED_COUNT 12
+
 /* Mirrors components/bsp_cores3/include/bsp_cores3.h. */
+typedef struct {
+    uint8_t year;
+    uint8_t month;
+    uint8_t day;
+    uint8_t hour;
+    uint8_t minute;
+    uint8_t second;
+} bsp_datetime_t;
+
 typedef struct {
     bool enabled;
     uint8_t attempts;
@@ -39,3 +50,10 @@ bool bsp_servo_is_initialized(void);
 esp_err_t bsp_servo_set_pose(float pan_deg, float tilt_deg);
 esp_err_t bsp_servo_read_pose(float *pan_deg, float *tilt_deg);
 esp_err_t bsp_servo_read_status(bsp_servo_status_t *out);
+
+/* Extended surface used by app_core.c. */
+esp_err_t bsp_servo_set_trims(float pan_trim_deg, float tilt_trim_deg);
+esp_err_t bsp_power_set_backlight(uint8_t brightness);
+void bsp_py32_set_leds(const uint16_t *rgb565, size_t count);
+int bsp_audio_volume_pct(void);
+bool bsp_audio_muted(void);

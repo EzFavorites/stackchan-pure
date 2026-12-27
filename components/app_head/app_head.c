@@ -5,9 +5,7 @@
 #include "head_planner.h"
 #include "hw_trace.h"
 
-
 #include <esp_log.h>
-#include <esp_random.h>
 #include <esp_timer.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/semphr.h>
@@ -47,9 +45,6 @@ static const char *TAG = "app/head";
 #define HEAD_CMD_PERIOD_MS 40u
 #define HEAD_CMD_MOVE_TIME_MS (2u * HEAD_CMD_PERIOD_MS)
 #define HEAD_CMD_DEADBAND_DEG 0.1f
-/* Still-window after a boot/wake/re-enable anchor: the head holds its pose
- * (no idle drift) for this long so it settles before the first drift. */
-#define HEAD_GRACE_MS 4000u
 
 /* Safety net cadence / thresholds (same values as Rust main.rs). */
 #define POSITION_POLL_EVERY 50      /* 1 Hz at 50 Hz ticks */
@@ -118,20 +113,14 @@ static bool s_actual_valid;
 static float s_actual_pan;
 static float s_actual_tilt;
 
-static float s_idle_pan;
-static float s_idle_tilt;
-static int s_idle_dir;                 /* +1 drift out, -1 drift back (ping-pong) */
-static uint32_t s_idle_next_ms;
-/* End of the boot/wake/re-enable still-window; idle drift is suppressed
- * while head_in_grace(now, s_grace_until) is true. */
-static uint32_t s_grace_until;
 /* Contract: on power-on (and re-enable) the head reads the live encoders,
  * writes that pose back as the goal and enables torque — then HOLDS the
- * current position. It must not pick an idle drift target before the first
- * command is received. `s_boot_anchored` is true once that anchor ran on
- * the first tick the rail was up; `s_commanded` is true once the owner has
- * issued a pose command (look_at / dance / track). While !s_commanded the
- * goal is the actual pose (idle_move=false), so no drift and no write. */
+ * current position. It never moves on its own: with no active motion
+ * command the goal is the actual pose (boot) or the last commanded pose,
+ * so the planner stays settled and no writes go out. `s_boot_anchored` is
+ * true once that anchor ran on the first tick the rail was up;
+ * `s_commanded` is true once the owner has issued a pose command
+ * (look_at / dance / track). */
 static bool s_boot_anchored;
 static bool s_commanded;
 
@@ -268,8 +257,7 @@ static void head_task(void *arg)
             s_needs_sync = true;
             s_sync_retry_ticks = 0;
             s_last_sent_valid = false;
-            s_idle_next_ms = 0;
-            s_grace_until = now + HEAD_GRACE_MS;
+
             s_last_cmd_ms = now;
             /* Fresh power-on (boot or re-enable): apply the hold contract.
              * s_boot_anchored is set only where the anchor ran (else branch
@@ -315,17 +303,16 @@ static void head_task(void *arg)
             s_torque_off = false;
             s_needs_sync = true;
             s_sync_retry_ticks = 0;
-            s_idle_next_ms = 0;
-            s_grace_until = now + HEAD_GRACE_MS;
+
             ESP_LOGI(TAG, "head: wake — servo anchored + torque re-enabled");
         }
 
         /* ---- first-tick anchor: read encoders → write pose back → torque
          * on, exactly once. Without this the boot (recovery predicate false:
-         * bus live + rail up) falls into idle target selection and drives to
-         * a random pose before the encoders were read. The goal is pinned to
-         * the actual pose, so the head HOLDS where it is until the first
-         * command. */
+         * bus live + rail up) would hold the last goal instead of the live
+         * pose. The goal is pinned to the actual pose, so the head HOLDS
+         * where it is until the first command. */
+
         if (head_needs_first_tick_anchor(bsp_servo_is_initialized(),
                                          s_rail_off, s_sleeping,
                                          s_boot_anchored)) {
@@ -340,19 +327,15 @@ static void head_task(void *arg)
             s_torque_off = false;
             s_needs_sync = true;
             s_sync_retry_ticks = 0;
-            s_idle_next_ms = 0;
-            s_grace_until = now + HEAD_GRACE_MS;
             s_last_cmd_ms = now;
             ESP_LOGI(TAG, "head: boot anchor — holding actual pose until first command");
         }
-
         /* ---- pick the target pose ---- */
         if (s_hold_active && (int32_t)(now - s_hold_until) >= 0) {
             s_hold_active = false;
         }
         float goal_pan;
         float goal_tilt;
-        bool idle_move = false;
         if (s_dance_active) {
             goal_pan = s_dance_pan;
             goal_tilt = s_dance_tilt;
@@ -362,34 +345,15 @@ static void head_task(void *arg)
         } else if (s_hold_active) {
             goal_pan = s_hold_pan;
             goal_tilt = s_hold_tilt;
-        } else if (!s_commanded) {
-            /* Boot, no command yet: hold the actual pose. The anchor set
-             * s_goal_* to the live encoders (via feedback sync below), so
-             * target == actual → settled → no write, no drift. */
-            idle_move = false;
+        } else {
+            /* No active motion command: hold the pose. At boot (!s_commanded)
+             * the feedback sync below pins the goal to the actual pose, so
+             * target == actual and the planner stays settled — the head holds
+             * where it is until the first command. After a command the goal
+             * is the last commanded pose, so the head stays there: servos
+             * move only on command (owner: no idle drift). */
             goal_pan = s_goal_pan;
             goal_tilt = s_goal_tilt;
-        } else {
-            /* Idle: hold the pose through the grace window, then drift in
-             * small relative ping-pong steps (never an absolute random jump)
-             * on an 8-15 s cadence. */
-            idle_move = true;
-            if (head_idle_drift_allowed(now, s_grace_until, s_commanded) &&
-                (s_idle_next_ms == 0 || (int32_t)(now - s_idle_next_ms) >= 0)) {
-                float np = s_idle_pan, nt = s_idle_tilt;
-                head_idle_target(s_idle_pan, s_idle_tilt, s_idle_dir, esp_random,
-                                 &np, &nt,
-                                 -MAX_PAN_DEG, MAX_PAN_DEG,
-                                 MIN_TILT_DEG, MAX_TILT_DEG);
-                s_idle_pan = np;
-                s_idle_tilt = nt;
-                s_idle_dir = (s_idle_dir >= 0) ? -1 : 1; /* out, then back */
-                s_idle_next_ms = now + head_idle_interval(
-                    HEAD_IDLE_INTERVAL_MIN_MS, HEAD_IDLE_INTERVAL_MAX_MS,
-                    esp_random);
-            }
-            goal_pan = s_idle_pan;
-            goal_tilt = s_idle_tilt;
         }
         if (!isfinite(goal_pan)) goal_pan = 0.0f;
         if (!isfinite(goal_tilt)) goal_tilt = 0.0f;
@@ -418,7 +382,6 @@ static void head_task(void *arg)
             s_torque_off = false;
             s_needs_sync = true;
             s_sync_retry_ticks = 0;
-            s_grace_until = now + HEAD_GRACE_MS;
             ESP_LOGI(TAG, "head: torque re-enabled (operator commanded new pose)");
         }
 
@@ -485,8 +448,7 @@ static void head_task(void *arg)
             target_pan = clampf(goal_pan + s_off_yaw, -MAX_PAN_DEG, MAX_PAN_DEG);
             target_tilt = clampf(goal_tilt + s_off_tilt, MIN_TILT_DEG, MAX_TILT_DEG);
         }
-        const head_motion_profile_t *prof =
-            idle_move ? &HEAD_PROFILE_IDLE : &HEAD_PROFILE_ACTIVE;
+        const head_motion_profile_t *prof = &HEAD_PROFILE_ACTIVE;
         float pan = head_axis_step(&s_pan, target_pan, HEAD_DT_S, prof);
         float tilt = head_axis_step(&s_tilt, target_tilt, HEAD_DT_S, prof);
 
@@ -520,9 +482,8 @@ static void head_task(void *arg)
                 /* Rate-limited [hw]head pose trace for device-side motion check. */
                 if ((int32_t)(now - s_last_pose_log_ms) >= 1000) {
                     s_last_pose_log_ms = now;
-                    HW_LOGI("head", "pose=(%.1f, %.1f) goal=(%.1f, %.1f) idle=%d grace=%d settled=%d",
+                    HW_LOGI("head", "pose=(%.1f, %.1f) goal=(%.1f, %.1f) settled=%d",
                             pan, tilt, target_pan, target_tilt,
-                            idle_move ? 1 : 0, head_in_grace(now, s_grace_until) ? 1 : 0,
                             settled ? 1 : 0);
                 }
             } else {
@@ -700,8 +661,6 @@ esp_err_t app_head_init(void)
     s_last_cmd_ms = now_ms();
     s_pan = (head_axis_t){0.0f, 0.0f, 0.0f};
     s_tilt = (head_axis_t){0.0f, 0.0f, 0.0f};
-    s_idle_dir = 1;
-    s_grace_until = 0;
     s_boot_anchored = false;
     s_commanded = false;
     s_last_pose_log_ms = 0;
@@ -723,7 +682,7 @@ void app_head_look_at(float pan_deg, float tilt_deg, uint32_t hold_ms)
         xSemaphoreGive(s_lock);
         return;
     }
-    s_commanded = true;   /* a real operator pose: idle drift is now allowed */
+    s_commanded = true;   /* a real operator pose: stop boot-holding */
     s_hold_active = hold_ms > 0;
     s_hold_pan = pan_deg;
     s_hold_tilt = tilt_deg;
@@ -848,9 +807,6 @@ void app_head_set_sleeping(bool sleeping)
     s_needs_sync = true;
     s_sync_retry_ticks = 0;
     if (!sleeping) {
-        s_idle_pan = 0.0f;
-        s_idle_tilt = 0.0f;
-        s_idle_next_ms = 0;
         s_last_cmd_ms = now_ms();
     }
     xSemaphoreGive(s_lock);
@@ -862,9 +818,6 @@ void app_head_reset(void)
     xSemaphoreTake(s_lock, portMAX_DELAY);
     s_hold_active = false;
     s_dance_active = false;
-    s_idle_pan = 0.0f;
-    s_idle_tilt = 0.0f;
-    s_idle_next_ms = 0;
     s_goal_pan = 0.0f;
     s_goal_tilt = 0.0f;
     s_pan.vel = 0.0f;
@@ -897,7 +850,6 @@ esp_err_t app_head_set_torque(bool enabled)
                 s_sleep_torque_dropped = false;
                 s_needs_sync = true;
                 s_sync_retry_ticks = 0;
-                s_grace_until = now_ms() + HEAD_GRACE_MS;
             } else {
                 s_last_sent_valid = false;
                 s_needs_sync = true;
@@ -957,7 +909,6 @@ void app_head_set_enabled(bool enabled)
         }
     } else if (enabled) {
         xSemaphoreTake(s_lock, portMAX_DELAY);
-        s_idle_next_ms = 0;
         s_last_cmd_ms = now_ms();
         /* The head task raises the rail + lazy-inits + torque-on when it
          * next runs; nothing to do synchronously here beyond flag clearing

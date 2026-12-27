@@ -110,6 +110,10 @@ esp_err_t bsp_servo_set_pose_timed(float pan_deg, float tilt_deg,
     head_fakes.last_tilt = tilt_deg;
     head_fakes.last_move_time_ms = move_time_ms;
     head_fakes.last_moving_speed = moving_speed;
+    /* A real servo follows the commanded pose, so the encoders report it
+     * back: keeps the 1 Hz stall supervision quiet once the move settles. */
+    head_fakes.read_pan = pan_deg;
+    head_fakes.read_tilt = tilt_deg;
     return ESP_OK;
 }
 
@@ -132,7 +136,6 @@ const char *esp_err_to_name(esp_err_t code)
     return "ERR";
 }
 
-uint32_t esp_random(void) { return 1u; }
 
 /* Test-controllable clock (ms): head_fakes_reset() zeroes it. */
 void test_advance_ms(uint32_t ms) { s_test_now_us += (int64_t)ms * 1000; }
@@ -244,10 +247,10 @@ static void test_torque_anchor_path(void)
     CHECK(s_mutex_held == 0);
 }
 
-/* Defect ① regression: at boot the head must read the live encoders, write
+/* Regression: at boot the head must read the live encoders, write
  * that pose back (anchor), enable torque and then HOLD the actual pose —
- * it must NOT drive to a random idle target before the first command. */
-static void test_boot_hold_no_idle_drift(void)
+ * it must NOT drive anywhere before the first command. */
+static void test_boot_hold_no_motion_before_command(void)
 {
     head_fakes_reset();
     test_task_reset_capture();
@@ -257,7 +260,7 @@ static void test_boot_hold_no_idle_drift(void)
     CHECK(test_task_run_once() == 1);
 
     /* Tick 1: recovery predicate is false (bus live, rail up) so the boot
-     * would fall through to idle — the first-tick anchor must fire instead. */
+     * must anchor (read+write back) rather than drive anywhere. */
     CHECK(head_fakes.anchor_calls == 1);
     CHECK(head_fakes.torque_on == true);
     CHECK(head_fakes.pose_calls == 0);   /* NO timed write to a random pose */
@@ -268,24 +271,24 @@ static void test_boot_hold_no_idle_drift(void)
     CHECK(fabsf(s_pan.pos - 20.0f) < 0.01f);
     CHECK(fabsf(s_tilt.pos - 10.0f) < 0.01f);
 
-    /* Run for 30 ticks (600 ms) with no command: still no drift/write. */
+    /* Run for 30 ticks (600 ms) with no command: still no write. */
     for (int i = 0; i < 30; ++i) {
         test_advance_ms(20);
         CHECK(test_task_run_once() == 1);
     }
-    CHECK(head_fakes.pose_calls == 0);   /* no drift write before command */
+    CHECK(head_fakes.pose_calls == 0);   /* no write before command */
     CHECK(fabsf(s_pan.pos - 20.0f) < 0.01f);
     CHECK(fabsf(s_tilt.pos - 10.0f) < 0.01f);
     CHECK(head_fakes.anchor_calls == 1);   /* anchor ran exactly once */
 
-    /* Advance well past the grace window with still no command: idle drift
-     * is gated on s_commanded, so the pose must stay pinned. */
+    /* Advance far beyond any former drift interval with still no command:
+     * with no active motion command the pose must stay pinned. */
     test_advance_ms(60000);
     for (int i = 0; i < 50; ++i) {
         test_advance_ms(20);
         CHECK(test_task_run_once() == 1);
     }
-    CHECK(head_fakes.pose_calls == 0);   /* still no drift write before command */
+    CHECK(head_fakes.pose_calls == 0);   /* no write after a long idle */
     CHECK(fabsf(s_pan.pos - 20.0f) < 0.01f);
     CHECK(fabsf(s_tilt.pos - 10.0f) < 0.01f);
 
@@ -304,13 +307,29 @@ static void test_boot_hold_no_idle_drift(void)
     CHECK(head_fakes.last_move_time_ms >= HEAD_CMD_MOVE_TIME_MS);
     CHECK(head_fakes.last_move_time_ms <= HEAD_MOVE_TIME_MAX_MS);
     CHECK(s_mutex_held == 0);
+    /* Let the move finish, then run a long no-command hold. The head must
+     * hold the commanded pose: no new motion, no drift, no writes. */
+    int guard = 0;
+    while (!head_axis_settled(&s_pan, 35.0f) && guard++ < 500) {
+        test_advance_ms(20);
+        CHECK(test_task_run_once() == 1);
+    }
+    test_advance_ms(60000);
+    int pc2 = head_fakes.pose_calls;
+    for (int i = 0; i < 50; ++i) {
+        test_advance_ms(20);
+        CHECK(test_task_run_once() == 1);
+    }
+    CHECK(head_fakes.pose_calls == pc2);   /* no write after settle */
+    CHECK(fabsf(s_pan.pos - 35.0f) < 0.01f);
+    CHECK(fabsf(s_tilt.pos - 20.0f) < 0.01f);
 }
 
 int main(void)
 {
     test_idempotent_set_enabled();
     test_torque_anchor_path();
-    test_boot_hold_no_idle_drift();
+    test_boot_hold_no_motion_before_command();
     if (failures == 0) {
         printf("head_lock: all assertions passed\n");
         return 0;

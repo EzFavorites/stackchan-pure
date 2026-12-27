@@ -9,16 +9,15 @@ extern "C" {
 #endif
 
 /*
- * Pure head-motion math (jerk-limited S-curve + idle drift selection).
+ * Pure head-motion math (jerk-limited S-curve).
  *
  * Extracted from app_head.c so the trajectory/phasing maths is host-
  * testable (tests/test_head_planner.c): no ESP-IDF, no FreeRTOS, no
  * hardware. The head task supplies the axis state and the tick dt; the
- * planner only advances the state and selects goals.
+ * planner only advances the state.
  *
  * Limits are per-move constants chosen to bound servo whine:
  *   active : vmax=80°/s  amax=300°/s²  jmax=1500°/s³
- *   idle   : vmax=20°/s  amax=120°/s²  jmax=500°/s³
  * Start/stop acceleration is continuous (jerk-limited); endpoints settle
  * at zero velocity AND zero acceleration (no step in the commanded pose).
  */
@@ -38,7 +37,6 @@ typedef struct {
 } head_motion_profile_t;
 
 extern const head_motion_profile_t HEAD_PROFILE_ACTIVE;
-extern const head_motion_profile_t HEAD_PROFILE_IDLE;
 
 /* Settle window: snap to target when within these bounds and at rest. */
 #define HEAD_SETTLE_POS_DEG 0.02f
@@ -56,30 +54,6 @@ float head_axis_step(head_axis_t *a, float target, float dt,
  * tolerance and zero acceleration). */
 bool head_axis_settled(const head_axis_t *a, float target);
 
-/* ---- Idle drift ----------------------------------------------------
- * Post-grace idle: every IDLE_MIN..IDLE_MAX ms pick a SMALL RELATIVE drift
- * from the current pose (pan ±IDLE_PAN_DEG, tilt 0..IDLE_TILT_DEG) and
- * then return smoothly (ping-pong), never an absolute random jump. */
-
-#define HEAD_IDLE_PAN_MAX_DEG 4.0f
-#define HEAD_IDLE_TILT_MAX_DEG 4.0f
-#define HEAD_IDLE_INTERVAL_MIN_MS 8000u
-#define HEAD_IDLE_INTERVAL_MAX_MS 15000u
-
-/* Pick the next idle target. `out_pan`/`out_tilt` are absolute and clamped
- * to [pan_min,pan_max] / [tilt_min,tilt_max]. The drift is at most
- * IDLE_PAN_MAX_DEG / IDLE_TILT_MAX_DEG from `cur_*`; `dir` >= 0 drifts out
- * (+), < 0 drifts back (−), so the head ping-pongs instead of jumping.
- * `rand` supplies a uniform unsigned source (esp_random on device). */
-void head_idle_target(float cur_pan, float cur_tilt, int dir,
-                      uint32_t (*rand)(void),
-                      float *out_pan, float *out_tilt,
-                      float pan_min, float pan_max,
-                      float tilt_min, float tilt_max);
-
-/* Pick the next idle interval (ms) uniformly in [min_ms, max_ms]. */
-uint32_t head_idle_interval(uint32_t min_ms, uint32_t max_ms,
-                            uint32_t (*rand)(void));
 /* Move window for one timed pose write, derived from the step the planner
  * actually asked for. SCSCL addr 44 "Running time" is honoured only when addr
  * 46 "Running speed" is 0 (time control), so the servo must never be asked
@@ -91,12 +65,6 @@ uint32_t head_idle_interval(uint32_t min_ms, uint32_t max_ms,
 
 void head_step_window(float delta_deg, float max_v, uint16_t min_ms,
                       uint16_t *move_time_ms);
-
-/* True while `now` is inside the boot/wake grace window. */
-static inline bool head_in_grace(uint32_t now, uint32_t grace_until)
-{
-    return (int32_t)(now - grace_until) < 0;
-}
 
 #ifdef __cplusplus
 }

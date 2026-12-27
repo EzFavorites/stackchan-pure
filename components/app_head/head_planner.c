@@ -3,8 +3,8 @@
 #include <math.h>
 
 /*
- * Pure jerk-limited (S-curve) axis planner + idle drift selection for the
- * head task. No ESP-IDF / FreeRTOS: host-testable (tests/test_head_planner.c).
+ * Pure jerk-limited (S-curve) axis planner for the head task. No ESP-IDF /
+ * FreeRTOS: host-testable (tests/test_head_planner.c).
  *
  * Why a jerk limit: the old trapezoid (vmax=120, amax=600) changed
  * acceleration instantaneously, so every boot / wake / idle goal made the
@@ -24,12 +24,6 @@ const head_motion_profile_t HEAD_PROFILE_ACTIVE = {
     .max_v = 80.0f,
     .max_a = 300.0f,
     .max_j = 1500.0f,
-};
-
-const head_motion_profile_t HEAD_PROFILE_IDLE = {
-    .max_v = 20.0f,
-    .max_a = 120.0f,
-    .max_j = 500.0f,
 };
 
 static float clampf(float v, float lo, float hi)
@@ -134,28 +128,6 @@ bool head_axis_settled(const head_axis_t *a, float target)
            fabsf(a->acc) <= HEAD_SETTLE_VEL_DEGS;
 }
 
-void head_idle_target(float cur_pan, float cur_tilt, int dir,
-                      uint32_t (*rand)(void),
-                      float *out_pan, float *out_tilt,
-                      float pan_min, float pan_max,
-                      float tilt_min, float tilt_max)
-{
-    float sign = (dir >= 0) ? 1.0f : -1.0f;
-    float f1 = rand ? (float)(rand() % 1001u) / 1000.0f : 0.0f;
-    float f2 = rand ? (float)(rand() % 1001u) / 1000.0f : 0.0f;
-    float pan = cur_pan + sign * f1 * HEAD_IDLE_PAN_MAX_DEG;
-    float tilt = cur_tilt + sign * f2 * HEAD_IDLE_TILT_MAX_DEG;
-    if (out_pan) *out_pan = clampf(pan, pan_min, pan_max);
-    if (out_tilt) *out_tilt = clampf(tilt, tilt_min, tilt_max);
-}
-
-uint32_t head_idle_interval(uint32_t min_ms, uint32_t max_ms,
-                            uint32_t (*rand)(void))
-{
-    if (max_ms < min_ms) max_ms = min_ms;
-    uint32_t r = rand ? rand() : 0u;
-    return min_ms + (r % (max_ms - min_ms + 1u));
-}
 void head_step_window(float delta_deg, float max_v, uint16_t min_ms,
                       uint16_t *move_time_ms)
 {

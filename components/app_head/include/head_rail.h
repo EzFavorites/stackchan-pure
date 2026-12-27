@@ -28,24 +28,13 @@ static inline bool head_enabled_needs_recovery(bool disabled_torque_dropped,
 /* True when the head must run its first-tick anchor (read encoders, write
  * that pose back, enable torque) before any motion. On boot the recovery
  * predicate is false (bus live, rail up, torque never dropped while the
- * switch was off), so without this the first tick would fall straight into
- * idle target selection and drive to a random pose before the encoders
- * were ever read. The anchor runs exactly once, on the first tick where
- * the bus is live and the rail is up and we are not asleep. */
+ * switch was off), so without this the first tick would hold the last goal
+ * instead of the live pose. The anchor runs exactly once, on the first tick
+ * where the bus is live and the rail is up and we are not asleep. */
 static inline bool head_needs_first_tick_anchor(bool bus_initialized,
                                                 bool rail_off,
                                                 bool sleeping,
                                                 bool already_anchored)
 {
     return bus_initialized && !rail_off && !sleeping && !already_anchored;
-}
-
-/* True when idle drift is permitted: at least one operator command has
- * been received (so a boot with no command HOLDS the actual pose) and the
- * boot/wake grace window has elapsed. While false, the head must hold the
- * live pose rather than pick a random idle target. */
-static inline bool head_idle_drift_allowed(uint32_t now, uint32_t grace_until,
-                                           bool have_command)
-{
-    return have_command && !head_in_grace(now, grace_until);
 }
