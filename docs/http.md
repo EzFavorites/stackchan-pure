@@ -512,7 +512,7 @@ the operator's HTTP session if the SSID changed. Reboot to apply.
 | `led_brightness` | 0–100 | `40` | immediate | Peak ring brightness: `peak = round(pct * 255 / 100)` (40 → 102, the legacy hard-coded peak). Breath keeps a 0.6× trough, `surprised` holds a flat peak, `0` = dark. Clamped to 0–100. |
 | `lcd_enabled` | bool | `true` | **immediate** | LCD master switch; `false` kills the backlight and pauses every panel blit (avatar + camera preview). Servo / audio / network / HTTP keep running. `true` restores the backlight and forces a full redraw. |
 | `lcd_backlight` | 0–100 | `60` | immediate | Backlight percent; applied while `lcd_enabled`, stored when off and applied on re-enable. Clamped to 0–100. |
-| `camera_follow_enabled` | bool | `true` | **immediate** | Camera tracking / face-cascade drives head + gaze. `false` releases the tracking hold (head → idle), resets latch + engagement hysteresis and publishes a neutral gaze perception; preview and capture keep running. |
+| `camera_follow_enabled` | bool | `true` | **immediate** | Camera tracking / face-cascade drives head + gaze while awake (`follow && awake`; preview while asleep blits only, no tracker). `false` releases the tracking hold (head → idle), resets latch + engagement hysteresis and publishes a neutral gaze perception; preview and capture keep running. |
 
 `POST /behavior` accepts `{"field":"<name>","value":<bool>}` and
 answers `{"reboot_required":false}` for `servo_enabled`,
