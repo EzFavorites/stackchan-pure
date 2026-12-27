@@ -26,6 +26,15 @@ CONFIG_FREERTOS_HZ=1000
 CONFIG_COMPILER_OPTIMIZATION_PERF=y
 CONFIG_SPIRAM=y
 CONFIG_SPIRAM_MALLOC_ALWAYSINTERNAL=512
+# BLOCKER B: prefer PSRAM for WiFi/LWIP allocations. The prebuilt WiFi lib
+# allocates its buffers through wifi_malloc/calloc/realloc, which under
+# this option call heap_caps_*_prefer(..., SPIRAM, ...INTERNAL), so the
+# static TX/RX + cache TX buffer pools live in PSRAM (6.7 MB) instead of
+# the 16-17 KiB of general internal at boot. It also removes runtime
+# malloc from the WiFi TX path and routes lwIP pbufs (mdns send) to
+# PSRAM — the two sources of the streaming-time ERR_MEM/ENOMEM.
+CONFIG_SPIRAM_TRY_ALLOCATE_WIFI_LWIP=y
+
 # Allow static buffers (.bss) to live in PSRAM via EXT_RAM_BSS_ATTR. The
 # 120 KiB of NUS line pool / framer / audio synth / WakeNet ring that used
 # to sit in internal DRAM is what starved every boot-time allocator (SD,
