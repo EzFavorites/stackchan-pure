@@ -394,19 +394,27 @@ static void camera_task(void *arg)
             }
         }
         bool follow = app_avatar_camera_follow();
-        if (follow && !s_follow_prev) {
-            /* Follow just re-enabled: restart the tracker cadence so the
+        /* WAKE/CAMERA 2选1 (owner): preview (`camera_mode`) may stream while
+         * asleep, but the head-tracker belongs to the follow pipeline and
+         * only runs while the bot is awake. Running the face cascade in a
+         * preview-only stream oversubscribed CPU1 (run6 f32: track≈95 ms vs
+         * a 68 ms frame interval) and disturbed WiFi stability on the same
+         * core. Gate both the tracker and its enable/disable bookkeeping on
+         * `follow && woken` (woken from the top of the loop). */
+        bool tracking = follow && woken;
+        if (tracking && !s_follow_prev) {
+            /* Tracking just re-enabled: restart the tracker cadence so the
              * first step doesn't see a giant dt from the disabled gap. */
             s_last_step_ms = now_ms_cam();
         }
-        if (!follow && s_follow_prev) {
-            /* Follow just disabled: release the tracking hold so the head
-             * returns to idle, forget the latch + engagement hysteresis and
-             * publish a neutral perception (gaze stops tracking). */
-            /* No consumer left for this frame (tracker block is skipped
-             * when follow is false): give it back to the DVP before the
-             * possibly lock-blocked head call so it can refill while we
-             * wait on the head lock. */
+        if (!tracking && s_follow_prev) {
+            /* Tracking just stopped (follow disabled or bot asleep):
+             * release the tracking hold so the head returns to idle, forget
+             * the latch + engagement hysteresis and publish a neutral
+             * perception (gaze stops tracking). */
+            /* No consumer left for this frame (tracker block is skipped):
+             * give it back to the DVP before the possibly lock-blocked head
+             * call so it can refill while we wait on the head lock. */
             if (!released) {
                 bsp_camera_release();
                 released = true;
@@ -422,10 +430,10 @@ static void camera_task(void *arg)
             memset(&p, 0, sizeof(p));
             app_avatar_set_perception(&p);
         }
-        s_follow_prev = follow;
+        s_follow_prev = tracking;
 
         if (s_tracker_ready && s_tracker_scratch != NULL &&
-            len >= CAMERA_FRAME_BYTES && follow) {
+            len >= CAMERA_FRAME_BYTES && tracking) {
             uint32_t now = now_ms_cam();
             uint32_t dt_ms = now - s_last_step_ms;
             s_last_step_ms = now;
@@ -527,35 +535,39 @@ static void camera_task(void *arg)
                 s_perf.pub_sum += us;
                 if (us > s_perf.pub_max) s_perf.pub_max = us;
             }
-            if (++s_perf.n >= 32) {
-                HW_LOGI("camera",
-                        "f32 int=%lu/%lu fetch=%lu/%lu blit=%lu/%lu"
-                        " track=%lu/%lu pub=%lu/%lu fails=%lu hwm=%u",
-                        (unsigned long)(s_perf.int_sum / s_perf.n),
-                        (unsigned long)s_perf.int_max,
-                        (unsigned long)(s_perf.fetch_sum / s_perf.n),
-                        (unsigned long)s_perf.fetch_max,
-                        (unsigned long)(s_perf.blit_sum / s_perf.n),
-                        (unsigned long)s_perf.blit_max,
-                        (unsigned long)(s_perf.track_sum / s_perf.n),
-                        (unsigned long)s_perf.track_max,
-                        (unsigned long)(s_perf.pub_sum / s_perf.n),
-                        (unsigned long)s_perf.pub_max,
-                        (unsigned long)s_perf.fails,
-                        (unsigned)uxTaskGetStackHighWaterMark(s_task));
-                s_perf.n = 0;
-                s_perf.fetch_sum = s_perf.fetch_max = 0;
-                s_perf.blit_sum = s_perf.blit_max = 0;
-                s_perf.track_sum = s_perf.track_max = 0;
-                s_perf.pub_sum = s_perf.pub_max = 0;
-                s_perf.int_sum = s_perf.int_max = 0;
-            }
         }
 
         /* Not released above when the tracker is disabled or the frame is
          * short (no `data` consumer): re-queue it for the DVP. */
         if (!released) {
             bsp_camera_release();
+        }
+
+        /* Perf log lives outside the tracker block so preview-only streams
+         * (tracker gated off while asleep) still emit the f32 streaming
+         * proof; track/pub then read 0. */
+        if (++s_perf.n >= 32) {
+            HW_LOGI("camera",
+                    "f32 int=%lu/%lu fetch=%lu/%lu blit=%lu/%lu"
+                    " track=%lu/%lu pub=%lu/%lu fails=%lu hwm=%u",
+                    (unsigned long)(s_perf.int_sum / s_perf.n),
+                    (unsigned long)s_perf.int_max,
+                    (unsigned long)(s_perf.fetch_sum / s_perf.n),
+                    (unsigned long)s_perf.fetch_max,
+                    (unsigned long)(s_perf.blit_sum / s_perf.n),
+                    (unsigned long)s_perf.blit_max,
+                    (unsigned long)(s_perf.track_sum / s_perf.n),
+                    (unsigned long)s_perf.track_max,
+                    (unsigned long)(s_perf.pub_sum / s_perf.n),
+                    (unsigned long)s_perf.pub_max,
+                    (unsigned long)s_perf.fails,
+                    (unsigned)uxTaskGetStackHighWaterMark(s_task));
+            s_perf.n = 0;
+            s_perf.fetch_sum = s_perf.fetch_max = 0;
+            s_perf.blit_sum = s_perf.blit_max = 0;
+            s_perf.track_sum = s_perf.track_max = 0;
+            s_perf.pub_sum = s_perf.pub_max = 0;
+            s_perf.int_sum = s_perf.int_max = 0;
         }
     }
 }
