@@ -20,6 +20,53 @@
 #include <string.h>
 #include <strings.h>
 #include <sys/select.h>
+#include <esp_heap_caps.h>
+static const char *TAG = "app/mdns";
+
+
+/*
+ * Allocation-failure attribution (BLOCKER B). The mDNS send path reports
+ * errno=ENOMEM while a DVP camera stream is running, but /health's
+ * internal_free_bytes stays ~9.8 KiB — the general internal pool is not
+ * exhausted, so the ENOMEM must come from a specific allocation failing
+ * (DMA-capable internal, or the lwIP/WiFi TX path). heap_caps has a single
+ * process-wide failed-alloc hook; register it here and store the last
+ * failure (ISR-safe: no logging from the hook). The mDNS send-failure path
+ * prints the stored attribution + live heap state, so one log line names
+ * the exact allocation that is starving.
+ */
+
+static volatile uint32_t s_alloc_fail_count;
+static volatile size_t s_alloc_fail_size;
+static volatile uint32_t s_alloc_fail_caps;
+static volatile const char *s_alloc_fail_fn;
+
+static void alloc_failed_hook(size_t size, uint32_t caps, const char *function_name)
+{
+    s_alloc_fail_count++;
+    s_alloc_fail_size = size;
+    s_alloc_fail_caps = caps;
+    s_alloc_fail_fn = function_name;
+}
+
+static void dump_alloc_failure(const char *where)
+{
+    uint32_t count = s_alloc_fail_count;
+    uint32_t caps = s_alloc_fail_caps;
+    const char *fn = s_alloc_fail_fn;
+    ESP_LOGW(TAG,
+             "%s: alloc-fail count=%u last={size=%u caps=0x%x%s%s%s fn=%s} "
+             "heap internal=%u largest=%u dma_internal=%u",
+             where,
+             (unsigned)count, (unsigned)s_alloc_fail_size, (unsigned)caps,
+             (caps & MALLOC_CAP_INTERNAL) ? " INTERNAL" : "",
+             (caps & MALLOC_CAP_DMA) ? " DMA" : "",
+             (caps & MALLOC_CAP_SPIRAM) ? " SPIRAM" : "",
+             fn != NULL ? fn : "?",
+             (unsigned)(heap_caps_get_free_size(MALLOC_CAP_INTERNAL) / 1024u),
+             (unsigned)(heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL) / 1024u),
+             (unsigned)(heap_caps_get_free_size(MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL) / 1024u));
+}
 
 /*
  * mDNS responder mirroring crates/stackchan-firmware/src/net/mdns.rs and
@@ -38,9 +85,9 @@
  *     heartbeat 1 s, per-axis deadband 0.1 deg
  *   - follower: when behavior.follower_leader_hostname is set, inbound
  *     leader TXT responses carrying yaw= + pitch= drive a 1500 ms LookAt
+
  */
 
-static const char *TAG = "app/mdns";
 
 static const char *MDNS_GROUP = "224.0.0.251";
 static const uint16_t MDNS_PORT = 5353;
@@ -501,6 +548,7 @@ static void send_announcement(int fd, const char *hostname, const uint8_t ip[4],
     if (len < 0) return;
     if (send_to_group(fd, s_tx, len) < 0) {
         ESP_LOGW(TAG, "mdns: announce send failed (%d)", errno);
+        dump_alloc_failure("mdns announce");
     }
 }
 
@@ -658,6 +706,7 @@ static void mdns_task(void *arg)
                 if (send_to_group(fd, s_tx, len) < 0) {
                     ESP_LOGW(TAG, "mdns: send response to %s failed (%d)",
                              inet_ntoa(peer.sin_addr), errno);
+                    dump_alloc_failure("mdns response");
                 } else {
                     announcer_record(&announcer, pose, now_ms32());
                 }
@@ -700,6 +749,12 @@ esp_err_t app_mdns_init(void)
     if (s_hostname[0] == '\0') {
         ESP_LOGI(TAG, "mdns: empty hostname configured — responder idle (task still beats)");
     }
+    /* Register the process-wide alloc-failure hook (idempotent; only the
+     * first registration is honored). This must happen after the heap is
+     * up and before any streaming can start. */
+    heap_caps_register_failed_alloc_callback(alloc_failed_hook);
+    ESP_LOGI(TAG, "mdns: alloc-failure hook registered");
+
     BaseType_t ok = xTaskCreate(mdns_task, "app_mdns", 5120, NULL, 3, NULL);
     return ok == pdPASS ? ESP_OK : ESP_ERR_NO_MEM;
 }
