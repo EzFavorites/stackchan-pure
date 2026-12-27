@@ -91,6 +91,36 @@ static void test_defaults(void)
     check(c.lcd_enabled == true, "default lcd_enabled true");
     check(c.lcd_backlight == 60, "default lcd_backlight 60");
     check(c.camera_follow_enabled == true, "default camera_follow_enabled true");
+    /* Owner hard rule: servo DISABLED by default — no default path may
+     * enable it. */
+    check(c.servo_enabled == false, "default servo_enabled false (owner)");
+}
+static void test_servo_default_off_and_explicit_on(void)
+{
+    /* RON with no servo_enabled field -> default off. */
+    app_settings_t c;
+    const char *no_servo =
+        "(\n"
+        "    behavior: (\n"
+        "        led_enabled: true,\n"
+        "    ),\n"
+        ");\n";
+    settings_parse_ron(no_servo, &c);
+    check(c.servo_enabled == false, "RON without servo_enabled -> off");
+
+    /* RON missing the behavior block entirely -> default off. */
+    settings_parse_ron("(\n);\n", &c);
+    check(c.servo_enabled == false, "empty RON -> servo off");
+
+    /* An explicit `servo_enabled: true` is still honoured (persisted file). */
+    const char *explicit_on =
+        "(\n"
+        "    behavior: (\n"
+        "        servo_enabled: true,\n"
+        "    ),\n"
+        ");\n";
+    settings_parse_ron(explicit_on, &c);
+    check(c.servo_enabled == true, "explicit servo_enabled: true honoured");
 }
 
 static void test_roundtrip(void)
@@ -141,6 +171,7 @@ int main(void)
     test_led_palette();
     test_led_565();
     test_defaults();
+    test_servo_default_off_and_explicit_on();
     test_roundtrip();
     test_clamp();
 

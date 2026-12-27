@@ -54,7 +54,7 @@ static void reset_state(void)
     g_settings_loaded = false;
     g_settings_get_ok = false;
     memset(&g_settings, 0, sizeof(g_settings));
-    g_settings.servo_enabled = true;   /* default cfg in app_settings_t */
+    g_settings.servo_enabled = true;   /* worst case cfg (see gate comment) */
     g_auto_release_calls = 0;
     g_trims_calls = 0;
     g_lcd_calls = 0;
@@ -71,12 +71,13 @@ static void reset_state(void)
 /* ---- fakes for app_core.c extern surface ------------------------- */
 
 /* app_settings. Model the REAL contract: app_settings_get() returns the
- * in-RAM config (the persisted one if loaded, the DEFAULT one otherwise)
- * with ESP_OK once the module is initialised — "loaded" is a separate
- * bool. So when settings are NOT loaded, get() still succeeds and yields
- * the default cfg (servo_enabled=true per settings_ron defaults). This is
- * precisely why the B4 gate needs app_settings_loaded(): a regression that
- * drops it would apply the default cfg to the servo on a fresh boot. */
+ * in-RAM config with ESP_OK once the module is initialised — "loaded" is a
+ * separate bool. When settings are NOT loaded the in-RAM config is the
+ * DEFAULT one; the RON default for servo_enabled is now FALSE (owner), but
+ * the tests below use a cfg with servo_enabled=true as the WORST CASE to
+ * pin the gate: a regression that drops app_settings_loaded() must never
+ * apply any cfg (even one that would enable the servo) before the settings
+ * file is actually read. */
 bool app_settings_loaded(void) { return g_settings_loaded; }
 esp_err_t app_settings_get(app_settings_t *out)
 {
@@ -236,14 +237,14 @@ static int failures;
 /* B4: the settings gate must stop the servo from being enabled when the
  * settings file is not loaded. A regression that drops
  * `app_settings_loaded()` from the gate would let app_head_set_enabled
- * run with the default cfg (servo_enabled=true) and fail this test. */
+ * run with the worst-case cfg (servo_enabled=true) and fail this test. */
 static void test_init_gate_blocks_servo_when_not_loaded(void)
 {
     reset_state();
     g_settings_loaded = false;
-    /* The real app_settings_get() returns ESP_OK with the DEFAULT cfg
-     * (servo_enabled=true) even when the file never loaded. Only the
-     * loaded flag is false — that is exactly what the gate must check. */
+    /* Worst-case cfg (servo_enabled=true), NOT the RON default (now false):
+     * this pins the gate invariant — no cfg may reach the servo before the
+     * settings file is read, whatever the cfg says. */
     g_settings_get_ok = true;
     g_settings.servo_enabled = true;
 

@@ -31,7 +31,10 @@ void settings_defaults(app_settings_t *c)
     c->lcd_enabled = true;
     c->lcd_backlight = 60;
     c->camera_follow_enabled = true;
-    c->servo_enabled = true;
+    /* Owner: servo must be DISABLED by default; no default/auto path may
+     * enable it. A fresh RON without the field (or a RON missing it) stays
+     * off; an explicit `servo_enabled: true` in the file is still honoured. */
+    c->servo_enabled = false;
 }
 
 /* ------------------------------------------------------------------ */

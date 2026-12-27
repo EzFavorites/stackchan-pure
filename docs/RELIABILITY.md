@@ -97,11 +97,13 @@ app_boot_mark_boot_complete()
 
 ## 舵机静音开关（behavior.servo_enabled）
 
-- 持久化在 `/sd/STACKCHAN.RON` 的 `behavior.servo_enabled`（默认 `true`）。
+- 持久化在 `/sd/STACKCHAN.RON` 的 `behavior.servo_enabled`（默认 `false`，owner 硬规则：
+  舵机默认禁用，不允许任何默认/自动路径开启；fresh RON 或缺字段均保持关闭，
+  显式 `servo_enabled: true` 仍会开启）。
 - Web「开关 / Flags」页新增 **舵机运动 / Servo motion**，走 `POST /behavior`
   `{"field":"servo_enabled","value":false}`，返回 `reboot_required:false`（立即生效）；
   也可用 MCP `set_behavior_flag` 或 `PUT /settings` 的 `behavior.servo_enabled`。
-- 关闭后：舵机任务立即释放力矩并丢弃一切 `look-at / motion / dance / idle` 目标，
+- 关闭后：舵机任务立即释放力矩并丢弃一切 `look-at / motion / dance` 目标，
   控制接口仍返回 204 但不会驱动舵机；舵机保持无力矩、安静。
 - 关闭状态下重新上电：`app_head_init()` **完全不调用 `bsp_servo_init()`**——不安装
   UART1 驱动、不使能力矩、不发任何舵机帧；head 任务仍运行并上报健康心跳（避免
