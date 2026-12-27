@@ -235,8 +235,43 @@ static void camera_task(void *arg)
          * the camera stays stopped. Preview (`camera_mode`) and a pending
          * capture keep their original priority and are NOT gated. */
         bool woken = app_avatar_is_awake();
+        bool follow = app_avatar_camera_follow();
+        /* WAKE gate (owner) continued: `tracking` (follow && woken) and its
+         * enable/disable bookkeeping are computed HERE, at the top of the
+         * loop, NOT after the frame fetch below. The `!want` idle poll
+         * (camera_mode off + follow on + bot asleep) would `continue`
+         * before a post-fetch release block could run, leaving
+         * s_follow_prev latched true, the head's s_track_active latched on,
+         * latch / engage / last_face stale and no neutral perception
+         * published -- so `look_at` (HTTP/BLE/ESP-NOW/MCP) was silently
+         * dropped while the bot slept. No frame is held at this point (the
+         * previous iteration released it at the bottom of the loop), so the
+         * bookkeeping below needs no bsp_camera_release(). */
+        bool tracking = follow && woken;
+        if (tracking && !s_follow_prev) {
+            /* Tracking just re-enabled: restart the tracker cadence so the
+             * first step doesn't see a giant dt from the disabled gap. */
+            s_last_step_ms = now_ms_cam();
+        }
+        if (!tracking && s_follow_prev) {
+            /* Tracking just stopped (follow disabled or bot asleep):
+             * release the tracking hold so the head returns to idle, forget
+             * the latch + engagement hysteresis and publish a neutral
+             * perception (gaze stops tracking). */
+            app_head_set_track_pose(false, 0.0f, 0.0f);
+            tracker_latch_reset(&s_latch);
+            tracker_engage_reset(&s_engage);
+            s_latch_was_locked = false;
+            s_have_pending = false;
+            s_last_face_present = false;
+            s_last_face_nx = s_last_face_ny = 0.0f;
+            app_avatar_perception_t p;
+            memset(&p, 0, sizeof(p));
+            app_avatar_set_perception(&p);
+        }
+        s_follow_prev = tracking;
         bool want = (app_avatar_camera_mode() && app_avatar_lcd_enabled())
-                 || (app_avatar_camera_follow() && woken)
+                 || tracking
                  || s_capture_pending;
         if (!want) {
             if (bsp_camera_streaming()) {
@@ -393,45 +428,6 @@ static void camera_task(void *arg)
                 if (us > s_perf.blit_max) s_perf.blit_max = us;
             }
         }
-        bool follow = app_avatar_camera_follow();
-        /* WAKE/CAMERA 2选1 (owner): preview (`camera_mode`) may stream while
-         * asleep, but the head-tracker belongs to the follow pipeline and
-         * only runs while the bot is awake. Running the face cascade in a
-         * preview-only stream oversubscribed CPU1 (run6 f32: track≈95 ms vs
-         * a 68 ms frame interval) and disturbed WiFi stability on the same
-         * core. Gate both the tracker and its enable/disable bookkeeping on
-         * `follow && woken` (woken from the top of the loop). */
-        bool tracking = follow && woken;
-        if (tracking && !s_follow_prev) {
-            /* Tracking just re-enabled: restart the tracker cadence so the
-             * first step doesn't see a giant dt from the disabled gap. */
-            s_last_step_ms = now_ms_cam();
-        }
-        if (!tracking && s_follow_prev) {
-            /* Tracking just stopped (follow disabled or bot asleep):
-             * release the tracking hold so the head returns to idle, forget
-             * the latch + engagement hysteresis and publish a neutral
-             * perception (gaze stops tracking). */
-            /* No consumer left for this frame (tracker block is skipped):
-             * give it back to the DVP before the possibly lock-blocked head
-             * call so it can refill while we wait on the head lock. */
-            if (!released) {
-                bsp_camera_release();
-                released = true;
-            }
-            app_head_set_track_pose(false, 0.0f, 0.0f);
-            tracker_latch_reset(&s_latch);
-            tracker_engage_reset(&s_engage);
-            s_latch_was_locked = false;
-            s_have_pending = false;
-            s_last_face_present = false;
-            s_last_face_nx = s_last_face_ny = 0.0f;
-            app_avatar_perception_t p;
-            memset(&p, 0, sizeof(p));
-            app_avatar_set_perception(&p);
-        }
-        s_follow_prev = tracking;
-
         if (s_tracker_ready && s_tracker_scratch != NULL &&
             len >= CAMERA_FRAME_BYTES && tracking) {
             uint32_t now = now_ms_cam();
