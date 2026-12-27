@@ -2,6 +2,11 @@
 #include <stdio.h>
 #include <string.h>
 #include <stdio.h>
+void head_fakes_reset(void);
+/* Test-controllable clock (ms). Declared here so head_fakes_reset() can
+ * zero it; the definition + esp_timer_get_time are below. */
+static int64_t s_test_now_us;
+void test_advance_ms(uint32_t ms);
 
 void head_fakes_reset(void)
 {
@@ -11,6 +16,9 @@ void head_fakes_reset(void)
     head_fakes.power_set = true;      /* rail raised at boot */
     head_fakes.rail_settled = true;
     head_fakes.rail_enabled = true;
+    head_fakes.read_pan = 0.0f;
+    head_fakes.read_tilt = 0.0f;
+    s_test_now_us = 0;
     s_lock = NULL;
     s_task = NULL;
     s_enabled = true;
@@ -89,18 +97,19 @@ esp_err_t bsp_servo_anchor_at_boot(void)
 esp_err_t bsp_servo_set_pose_timed(float pan_deg, float tilt_deg,
                                    uint16_t move_time_ms, uint16_t moving_speed)
 {
-    (void)pan_deg;
-    (void)tilt_deg;
-    (void)move_time_ms;
-    (void)moving_speed;
     head_fakes.pose_calls++;
+    head_fakes.pose_sent = true;
+    head_fakes.last_pan = pan_deg;
+    head_fakes.last_tilt = tilt_deg;
+    head_fakes.last_move_time_ms = move_time_ms;
+    head_fakes.last_moving_speed = moving_speed;
     return ESP_OK;
 }
 
 esp_err_t bsp_servo_read_pose(float *pan_deg, float *tilt_deg)
 {
-    if (pan_deg) *pan_deg = 0.0f;
-    if (tilt_deg) *tilt_deg = 0.0f;
+    if (pan_deg) *pan_deg = head_fakes.read_pan;
+    if (tilt_deg) *tilt_deg = head_fakes.read_tilt;
     return ESP_OK;
 }
 
@@ -117,7 +126,11 @@ const char *esp_err_to_name(esp_err_t code)
 }
 
 uint32_t esp_random(void) { return 1u; }
-int64_t esp_timer_get_time(void) { return 0; }
+
+/* Test-controllable clock (ms): head_fakes_reset() zeroes it. */
+void test_advance_ms(uint32_t ms) { s_test_now_us += (int64_t)ms * 1000; }
+int64_t esp_timer_get_time(void) { return s_test_now_us; }
+
 void app_health_beat(app_health_channel_t ch) { (void)ch; }
 
 /* Mutex fake: 0 = free, 1 = held. Take blocks (returns 0) while held so a
@@ -224,10 +237,66 @@ static void test_torque_anchor_path(void)
     CHECK(s_mutex_held == 0);
 }
 
+/* Defect ① regression: at boot the head must read the live encoders, write
+ * that pose back (anchor), enable torque and then HOLD the actual pose —
+ * it must NOT drive to a random idle target before the first command. */
+static void test_boot_hold_no_idle_drift(void)
+{
+    head_fakes_reset();
+    test_task_reset_capture();
+    head_fakes.read_pan = 20.0f;   /* head is actually sitting at 20°/10° */
+    head_fakes.read_tilt = 10.0f;
+    CHECK(app_head_init() == ESP_OK);
+    CHECK(test_task_run_once() == 1);
+
+    /* Tick 1: recovery predicate is false (bus live, rail up) so the boot
+     * would fall through to idle — the first-tick anchor must fire instead. */
+    CHECK(head_fakes.anchor_calls == 1);
+    CHECK(head_fakes.torque_on == true);
+    CHECK(head_fakes.pose_calls == 0);   /* NO timed write to a random pose */
+
+    /* The planner must be anchored to the actual pose, not (0,0). */
+    CHECK(fabsf(s_pan.pos - 20.0f) < 0.01f);
+    CHECK(fabsf(s_tilt.pos - 10.0f) < 0.01f);
+
+    /* Run for 30 ticks (600 ms) with no command: still no drift/write. */
+    for (int i = 0; i < 30; ++i) {
+        test_advance_ms(20);
+        CHECK(test_task_run_once() == 1);
+    }
+    CHECK(head_fakes.pose_calls == 0);
+    CHECK(fabsf(s_pan.pos - 20.0f) < 0.01f);
+    CHECK(fabsf(s_tilt.pos - 10.0f) < 0.01f);
+    CHECK(head_fakes.anchor_calls == 1);   /* anchor ran exactly once */
+
+    /* Advance well past the grace window with still no command: idle drift
+     * is gated on s_commanded, so the pose must stay pinned. */
+    test_advance_ms(60000);
+    for (int i = 0; i < 50; ++i) {
+        test_advance_ms(20);
+        CHECK(test_task_run_once() == 1);
+    }
+    CHECK(head_fakes.pose_calls == 0);
+    CHECK(fabsf(s_pan.pos - 20.0f) < 0.01f);
+    CHECK(fabsf(s_tilt.pos - 10.0f) < 0.01f);
+
+    /* Now the first operator command: the head must move toward it. */
+    int pc = head_fakes.pose_calls;
+    app_head_look_at(35.0f, 20.0f, 500);
+    for (int i = 0; i < 20; ++i) {
+        test_advance_ms(20);
+        CHECK(test_task_run_once() == 1);
+    }
+    CHECK(head_fakes.pose_calls > pc);     /* motion resumed after command */
+    CHECK(head_fakes.last_pan > 20.0f);    /* moving toward +35°, not random */
+    CHECK(s_mutex_held == 0);
+}
+
 int main(void)
 {
     test_idempotent_set_enabled();
     test_torque_anchor_path();
+    test_boot_hold_no_idle_drift();
     if (failures == 0) {
         printf("head_lock: all assertions passed\n");
         return 0;
@@ -235,3 +304,4 @@ int main(void)
     fprintf(stderr, "head_lock: %d assertion(s) failed\n", failures);
     return 1;
 }
+

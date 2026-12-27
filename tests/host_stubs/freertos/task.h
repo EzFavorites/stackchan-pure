@@ -8,20 +8,65 @@ BaseType_t xTaskCreate(TaskFunction_t pvTaskCode, const char *pcName,
                        UBaseType_t uxPriority, TaskHandle_t *pxCreatedTask);
 void vTaskDelay(uint32_t ticks);
 
+/* Captured by xTaskCreate so the host test can drive head_task directly.
+ * head_task is an infinite while(1) loop, so vTaskDelay longjmps back to
+ * the test after one loop iteration (setjmp is installed by the test). */
+#include <setjmp.h>
+
+static TaskFunction_t s_test_task_fn;
+static void *s_test_task_arg;
+static int s_test_task_runs;
+static jmp_buf s_test_task_env;
+static int s_test_task_armed;
+static uint32_t s_test_task_delayed_ticks;
+static int s_test_task_delay_count;   /* vTaskDelay calls in this run_once */
+
 BaseType_t xTaskCreate(TaskFunction_t pvTaskCode, const char *pcName,
                        uint32_t ulStackDepth, void *pvParameters,
                        UBaseType_t uxPriority, TaskHandle_t *pxCreatedTask)
 {
-    (void)pvTaskCode;
     (void)pcName;
     (void)ulStackDepth;
-    (void)pvParameters;
     (void)uxPriority;
+    s_test_task_fn = pvTaskCode;
+    s_test_task_arg = pvParameters;
     if (pxCreatedTask) *pxCreatedTask = (TaskHandle_t)1;
     return pdPASS;
 }
 
 void vTaskDelay(uint32_t ticks)
 {
-    (void)ticks;
+    s_test_task_delayed_ticks += ticks;
+    /* head_task loops `while(1){ vTaskDelay(...); ...body... }`. The first
+     * delay in a run_once is consumed so the body executes once; the second
+     * (top of the next iteration) longjmps back to the test. */
+    s_test_task_delay_count++;
+    if (s_test_task_armed && s_test_task_delay_count >= 2) {
+        longjmp(s_test_task_env, 1);
+    }
+}
+
+/* Host-test driver: run the captured task until vTaskDelay returns us.
+ * Installs setjmp on the first call; each call executes one loop iteration
+ * (delay at the top of head_task -> longjmp -> back here). */
+static int test_task_run_once(void)
+{
+    if (!s_test_task_fn) return 0;
+    if (setjmp(s_test_task_env) == 0) {
+        s_test_task_delay_count = 0;
+        s_test_task_armed = 1;
+        s_test_task_fn(s_test_task_arg);
+        s_test_task_armed = 0;
+    }
+    s_test_task_runs++;
+    return 1;
+}
+
+static void test_task_reset_capture(void)
+{
+    s_test_task_fn = 0;
+    s_test_task_arg = 0;
+    s_test_task_runs = 0;
+    s_test_task_armed = 0;
+    s_test_task_delayed_ticks = 0;
 }

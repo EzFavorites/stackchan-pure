@@ -26,6 +26,15 @@ typedef struct {
     bool rail_settled;   /* st.settled returned to app_head_init */
     bool rail_enabled;   /* st.enabled returned to app_head_init */
     int anchor_calls;    /* bsp_servo_anchor_at_boot() calls */
+    /* Pose the read fake returns (defaults to 0). */
+    float read_pan;
+    float read_tilt;
+    /* Last timed pose the head task commanded (for boot-hold proof). */
+    bool pose_sent;
+    float last_pan;
+    float last_tilt;
+    uint16_t last_move_time_ms;
+    uint16_t last_moving_speed;
 } head_bsp_fakes_t;
 
 extern head_bsp_fakes_t head_fakes;

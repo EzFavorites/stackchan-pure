@@ -125,6 +125,16 @@ static uint32_t s_idle_next_ms;
 /* End of the boot/wake/re-enable still-window; idle drift is suppressed
  * while head_in_grace(now, s_grace_until) is true. */
 static uint32_t s_grace_until;
+/* Contract: on power-on (and re-enable) the head reads the live encoders,
+ * writes that pose back as the goal and enables torque — then HOLDS the
+ * current position. It must not pick an idle drift target before the first
+ * command is received. `s_boot_anchored` is true once that anchor ran on
+ * the first tick the rail was up; `s_commanded` is true once the owner has
+ * issued a pose command (look_at / dance / track). While !s_commanded the
+ * goal is the actual pose (idle_move=false), so no drift and no write. */
+static bool s_boot_anchored;
+static bool s_commanded;
+
 /* 1 Hz rate limiter for the [hw]head pose trace (the loop runs at 50 Hz). */
 static uint32_t s_last_pose_log_ms;
 
@@ -250,6 +260,7 @@ static void head_task(void *arg)
                     xSemaphoreGive(s_lock);
                     continue;
                 }
+                s_boot_anchored = true;   /* the anchor ran here */
             }
             s_disabled_torque_dropped = false;
             s_torque_off = false;
@@ -260,6 +271,12 @@ static void head_task(void *arg)
             s_idle_next_ms = 0;
             s_grace_until = now + HEAD_GRACE_MS;
             s_last_cmd_ms = now;
+            /* Fresh power-on (boot or re-enable): apply the hold contract.
+             * s_boot_anchored is set only where the anchor ran (else branch
+             * above); a lazy init here leaves it false so the first-tick
+             * anchor runs on the next tick. No operator command yet, so the
+             * head must hold the actual pose. */
+            s_commanded = false;
             ESP_LOGI(TAG, "head: servo switch on — re-anchoring from feedback");
         }
 
@@ -303,6 +320,32 @@ static void head_task(void *arg)
             ESP_LOGI(TAG, "head: wake — servo anchored + torque re-enabled");
         }
 
+        /* ---- first-tick anchor: read encoders → write pose back → torque
+         * on, exactly once. Without this the boot (recovery predicate false:
+         * bus live + rail up) falls into idle target selection and drives to
+         * a random pose before the encoders were read. The goal is pinned to
+         * the actual pose, so the head HOLDS where it is until the first
+         * command. */
+        if (head_needs_first_tick_anchor(bsp_servo_is_initialized(),
+                                         s_rail_off, s_sleeping,
+                                         s_boot_anchored)) {
+            esp_err_t te = bsp_servo_anchor_at_boot();
+            if (te != ESP_OK) {
+                ESP_LOGW(TAG, "head: boot anchor failed: %s (retry next tick)",
+                         esp_err_to_name(te));
+                xSemaphoreGive(s_lock);
+                continue;
+            }
+            s_boot_anchored = true;
+            s_torque_off = false;
+            s_needs_sync = true;
+            s_sync_retry_ticks = 0;
+            s_idle_next_ms = 0;
+            s_grace_until = now + HEAD_GRACE_MS;
+            s_last_cmd_ms = now;
+            ESP_LOGI(TAG, "head: boot anchor — holding actual pose until first command");
+        }
+
         /* ---- pick the target pose ---- */
         if (s_hold_active && (int32_t)(now - s_hold_until) >= 0) {
             s_hold_active = false;
@@ -319,12 +362,19 @@ static void head_task(void *arg)
         } else if (s_hold_active) {
             goal_pan = s_hold_pan;
             goal_tilt = s_hold_tilt;
+        } else if (!s_commanded) {
+            /* Boot, no command yet: hold the actual pose. The anchor set
+             * s_goal_* to the live encoders (via feedback sync below), so
+             * target == actual → settled → no write, no drift. */
+            idle_move = false;
+            goal_pan = s_goal_pan;
+            goal_tilt = s_goal_tilt;
         } else {
             /* Idle: hold the pose through the grace window, then drift in
              * small relative ping-pong steps (never an absolute random jump)
              * on an 8-15 s cadence. */
             idle_move = true;
-            if (!head_in_grace(now, s_grace_until) &&
+            if (head_idle_drift_allowed(now, s_grace_until, s_commanded) &&
                 (s_idle_next_ms == 0 || (int32_t)(now - s_idle_next_ms) >= 0)) {
                 float np = s_idle_pan, nt = s_idle_tilt;
                 head_idle_target(s_idle_pan, s_idle_tilt, s_idle_dir, esp_random,
@@ -396,6 +446,15 @@ static void head_task(void *arg)
                     s_needs_sync = false;
                     s_stall_streak = 0;
                     s_safety_hold_until = 0;
+                    if (!s_commanded) {
+                        /* Boot-hold: pin the goal to the pose we just read,
+                         * so target == actual and the planner stays settled
+                         * (no write, no drift) until a command arrives. */
+                        s_goal_pan = ap;
+                        s_goal_tilt = at;
+                        s_last_goal_pan = ap;
+                        s_last_goal_tilt = at;
+                    }
                     ESP_LOGI(TAG, "head: synced actual=(%.1f, %.1f)", ap, at);
                 } else {
                     s_sync_retry_ticks = SYNC_RETRY_TICKS;
@@ -415,6 +474,11 @@ static void head_task(void *arg)
         float target_tilt;
         if ((int32_t)(now - s_safety_hold_until) < 0) {
             /* Stall / rail-sag hold: brake to a stop in place. */
+            target_pan = s_pan.pos;
+            target_tilt = s_tilt.pos;
+        } else if (!s_commanded) {
+            /* Boot-hold: target is the actual pose itself (no offset), so
+             * the planner stays settled exactly where the encoders are. */
             target_pan = s_pan.pos;
             target_tilt = s_tilt.pos;
         } else {
@@ -627,6 +691,8 @@ esp_err_t app_head_init(void)
     s_tilt = (head_axis_t){0.0f, 0.0f, 0.0f};
     s_idle_dir = 1;
     s_grace_until = 0;
+    s_boot_anchored = false;
+    s_commanded = false;
     s_last_pose_log_ms = 0;
     if (xTaskCreate(head_task, "app_head", 4096, NULL, 5, &s_task) != pdPASS) {
         return ESP_FAIL;
@@ -646,6 +712,7 @@ void app_head_look_at(float pan_deg, float tilt_deg, uint32_t hold_ms)
         xSemaphoreGive(s_lock);
         return;
     }
+    s_commanded = true;   /* a real operator pose: idle drift is now allowed */
     s_hold_active = hold_ms > 0;
     s_hold_pan = pan_deg;
     s_hold_tilt = tilt_deg;
@@ -669,6 +736,7 @@ void app_head_set_dance_pose(bool active, float pan_deg, float tilt_deg)
     }
     s_dance_active = active;
     if (active) {
+        s_commanded = true;
         s_dance_pan = pan_deg;
         s_dance_tilt = tilt_deg;
     }
@@ -686,6 +754,7 @@ void app_head_set_track_pose(bool active, float pan_deg, float tilt_deg)
     }
     s_track_active = active;
     if (active) {
+        s_commanded = true;
         s_track_pan = pan_deg;
         s_track_tilt = tilt_deg;
     }
