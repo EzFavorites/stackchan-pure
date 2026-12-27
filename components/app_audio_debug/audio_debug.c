@@ -107,7 +107,7 @@ static void audio_debug_task(void *arg)
     if (!parse_endpoint((const char *)arg, &ep)) {
         ESP_LOGE(TAG, "invalid target '%s' (expected ipv4:port); idle",
                  arg != NULL ? (const char *)arg : "");
-        vTaskDelete(NULL);
+        vTaskDeleteWithCaps(NULL);
         return;
     }
     ESP_LOGI(TAG, "streaming %u-byte UDP datagrams to %s:%u (wait for link)",
