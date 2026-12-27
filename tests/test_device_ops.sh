@@ -68,4 +68,11 @@ if "$SH" guard /dev/cu.usbmodemNOPE >"$TMP/g.out" 2>&1; then
 fi
 echo "ok"
 
+echo "== device ops: serial_guard benign reader mock (no DTR/RTS, reset scan) =="
+python3 "$ROOT/tests/test_serial_guard_mock.py" >"$TMP/mock.out" 2>&1 || {
+    cat "$TMP/mock.out"
+    fail "serial_guard mock test failed"
+}
+grep -q "^ok$" "$TMP/mock.out" || fail "serial_guard mock did not report ok"
+echo "ok"
 echo "all device_ops tests passed"

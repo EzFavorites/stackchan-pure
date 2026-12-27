@@ -30,8 +30,12 @@
 - ❌ **不要** `cat /dev/cu.usbmodem*`、`python -c "serial.Serial(...)"`、`screen`。
 - ❌ **不要**手动切 DTR/RTS（`dtr=True/rts=True` 会把芯片拽进下载模式 / USB 复位）。
 - ❌ **不要**在 `espflash` 附着时再开第二个 reader（第二个 open 会断言 DTR 复位芯片）。
-- ✅ 仓库内唯一允许的 pyserial 打开路径：`tools/serial_guard.py`（强制
-  `dtr=False rts=False dsrdtr=False xonxoff=False`，发现端口被占用直接退出）。
+- ✅ 仓库内唯一允许的串口打开路径：`tools/serial_guard.py`（**不用 pyserial**：
+  `O_NOCTTY|O_NONBLOCK` 打开 `/dev/cu.*`、只设数据路径（8N1），**从不触碰
+  DTR/RTS**——2026-12-27 实测连 pyserial 的"benign" `TIOCMBIC` 也会复位
+  USB-Serial-JTAG（uptime 221663→13070、首行 `rst:0x15`），这是旧 `log live`
+  复位根因。端口被占用直接退出；`capture` 扫到 ROM 复位标记
+  （`rst:0x…`/`abort()` 等）退出码 6，`device.sh log live` 随之报错而非假 PASS）。
 
 ## 2. 每次动手前：preflight
 

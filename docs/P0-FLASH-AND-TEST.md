@@ -39,9 +39,12 @@
    `cat /dev/cu.*`、`python -c "serial.Serial(...)"` 一律禁止。
    pyserial 默认 `dtr=True/rts=True` 会 USB 复位 ESP32-S3 USB-Serial-JTAG
    （2026-12-25 失联事故根因：`reset_reason=UsbReset`、ioreg 0 子设备、
-   `kiri usb list` 空）。仓库内唯一允许的 pyserial 打开路径是
-   `tools/serial_guard.py`（强制 `dtr=False rts=False dsrdtr=False xonxoff=False`，
-   发现端口被占用直接退出）。
+   `kiri usb list` 空）。仓库内唯一允许的串口打开路径是
+   `tools/serial_guard.py`（**不用 pyserial**：`O_NOCTTY|O_NONBLOCK` 打开
+   `/dev/cu.*`、只设数据路径（8N1），**从不触碰 DTR/RTS**——2026-12-27 实测连
+   pyserial 的"benign" `TIOCMBIC` 也会复位 USB-Serial-JTAG（uptime
+   221663→13070、首行 `rst:0x15`），这是旧 `log live` 复位根因；`capture`
+   扫到 ROM 复位标记退出码 6，`log live` 报错而非假 PASS）。
 
 网站已打包进 app（`web_asset.c`，120428 字节 HTML），不需要单独烧录。
 `device.sh` 自动探测端口、拒绝被占用的端口、把日志落到带时间戳的文件；

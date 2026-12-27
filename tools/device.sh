@@ -25,9 +25,11 @@
 #      USB-Serial-JTAG port issues a USB reset at open() (the 2026-12-25
 #      incident: reset_reason=UsbReset, ioreg 0 children, kiri usb list
 #      empty). The ONLY allowed opening path is tools/serial_guard.py,
-#      which clears dtr/rts (properties) and sets dsrdtr/xonxoff False, and
-#      refuses an already-open port (ONE READER ONLY). Every subcommand
-#      below goes through it (require_port -> serial_guard.py check).
+#      which opens with O_NOCTTY|O_NONBLOCK and NEVER touches DTR/RTS
+#      (any transition -- assert or clear -- resets USB-Serial-JTAG; even
+#      pyserial's "benign" TIOCMBIC reset the chip), and refuses an
+#      already-open port (ONE READER ONLY). Every subcommand below goes
+#      through it (require_port -> serial_guard.py check).
 #   6. PREFLIGHT BEFORE TOUCHING THE DEVICE. Run ./tools/device.sh
 #      preflight before flash/log/monitor; it reports USB presence
 #      (ioreg), Kiri passthrough, HTTP health and SD mount, and tells you
@@ -100,14 +102,6 @@ if [ -z "$ESPFLASH_BIN" ]; then
 fi
 
 
-# Python with pyserial for the benign live-log path (serial_guard.py needs
-# pyserial; prefer a python that already has it, else use uv to supply it).
-PY_SERIAL=""
-if python3 -c 'import serial' >/dev/null 2>&1; then
-    PY_SERIAL="python3"
-elif command -v uv >/dev/null 2>&1; then
-    PY_SERIAL="uv run --with pyserial python3"
-fi
 # --- Port discovery -----------------------------------------------------
 # CoreS3 enumerates as a USB-Serial-JTAG CDC device: /dev/cu.usbmodem*.
 # Pick the newest-present one; allow explicit override as $1 where relevant.
@@ -526,21 +520,29 @@ cmd_log() {
     local logfile="${LOG_DIR:-$PROJECT_DIR/logs}/${stamp}-${mode}.log"
 
     if [ "$mode" = "live" ]; then
-        # Live capture: a running app owns USB-Serial-JTAG, and espflash's
-        # monitor opens with DTR/RTS asserted -> "Failed to connect" and
-        # risks a USB reset. serial_guard.py opens with a benign handshake
-        # (rtscts=False dsrdtr=False) and reads the console stream in place.
+        # Live capture MUST NOT reset the chip. espflash monitor and pyserial
+        # both assert then clear DTR/RTS on open; on USB-Serial-JTAG that is a
+        # chip reset (log first line `rst:0x15 (USB_UART_CHIP_RESET)`, uptime
+        # 221663 -> 13070) and silently turned every early live-log test into
+        # a false PASS. serial_guard.py therefore opens with O_NOCTTY|O_NONBLOCK
+        # and never issues TIOCBIS/TIOCBIC/TIOCMGET/TIOCMSET, so DTR/RTS never
+        # transitions; it is stdlib-only (no pyserial, no uv needed).
         echo "Capturing 'live' log for ${sec}s on $port -> $logfile"
-        echo "(single reader: serial_guard benign open; never DTR/RTS)"
-        if [ -n "$PY_SERIAL" ]; then
-            $PY_SERIAL "$PROJECT_DIR/tools/serial_guard.py" capture \
-                "$port" "$logfile" "$sec" || true
-        else
-            echo "note: pyserial unavailable (no uv); " \
-                 "falling back to espflash monitor" >&2
-            python3 "$PROJECT_DIR/tools/capture_log.py" \
-                --port "$port" --espflash "$ESPFLASH_BIN" \
-                --seconds "$sec" --mode live --out "$logfile" || true
+        echo "(single reader: serial_guard benign open; never touches DTR/RTS)"
+        # Belt and braces: even if the chip still reboots (app bug, brownout),
+        # serial_guard scans the capture for ROM reset markers and exits 6.
+        # Fail the command rather than let a rebooted window count as a PASS.
+        set +e
+        python3 "$GUARD" capture "$port" "$logfile" "$sec"
+        local rc=$?
+        set -e
+        if [ "$rc" -eq 6 ]; then
+            echo "FAIL: device reset during the live window (rst: marker in log)" >&2
+            echo "      the capture is NOT evidence the app stayed alive." >&2
+            return 1
+        fi
+        if [ "$rc" -ne 0 ]; then
+            echo "note: live capture exited $rc (no device data captured?)" >&2
         fi
     else
         echo "Capturing 'boot' log for ${sec}s on $port -> $logfile"
