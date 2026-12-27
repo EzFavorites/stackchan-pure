@@ -5,7 +5,9 @@
 #include "app_wifi.h"
 
 #include <esp_log.h>
+#include <esp_heap_caps.h>
 #include <freertos/FreeRTOS.h>
+#include <freertos/idf_additions.h>
 #include <freertos/stream_buffer.h>
 #include <freertos/task.h>
 #include <lwip/sockets.h>
@@ -89,6 +91,15 @@ static void on_mic_frame(const int16_t *samples, size_t count, void *ctx)
     xStreamBufferSend(s_stream, samples, count * sizeof(int16_t), 0);
 }
 
+/* One long-lived UDP socket. Transient send failures (lwIP drops the
+ * datagram under internal-heap pressure, e.g. while the camera DVP task is
+ * running) must NOT tear the socket down: close()+socket() re-allocates the
+ * lwIP netconn on internal heap every time, and that churn is what starves
+ * the DVP controller's internal allocations (dma_desc ring) and produces the
+ * "DVP_CAM RX:<frame>-3840" tail-only log. The socket is dropped only after
+ * many consecutive failures; a real link outage closes it explicitly. */
+#define ADBG_SOCKET_FAIL_LIMIT    256u
+
 static void audio_debug_task(void *arg)
 {
     (void)arg;
@@ -105,6 +116,7 @@ static void audio_debug_task(void *arg)
     int fd = -1;
     int16_t frame[FRAME_SAMPLES];
     size_t filled = 0;
+    uint32_t send_fail_streak = 0;
     uint32_t last_err_log = 0;
 
     while (1) {
@@ -112,6 +124,7 @@ static void audio_debug_task(void *arg)
             if (fd >= 0) {
                 close(fd);
                 fd = -1;
+                send_fail_streak = 0;
                 ESP_LOGI(TAG, "link dropped, closing socket");
             }
             filled = 0;
@@ -139,17 +152,23 @@ static void audio_debug_task(void *arg)
                               (struct sockaddr *)&ep.dest, sizeof(ep.dest));
         filled = 0;
         if (sent < 0) {
-            uint32_t now = xTaskGetTickCount() * portTICK_PERIOD_MS;
-            if (last_err_log == 0 || (uint32_t)(now - last_err_log) >= 5000u) {
-                ESP_LOGW(TAG, "sendto failed; reopening socket");
-                last_err_log = now;
+            /* Keep the socket open: drop this frame only. */
+            if (++send_fail_streak >= ADBG_SOCKET_FAIL_LIMIT) {
+                close(fd);
+                fd = -1;
+                send_fail_streak = 0;
+                uint32_t now = xTaskGetTickCount() * portTICK_PERIOD_MS;
+                if (last_err_log == 0 || (uint32_t)(now - last_err_log) >= 5000u) {
+                    ESP_LOGW(TAG, "sendto failing continuously; reopening socket");
+                    last_err_log = now;
+                }
+                vTaskDelay(pdMS_TO_TICKS(1000));
             }
-            close(fd);
-            fd = -1;
+        } else {
+            send_fail_streak = 0;
         }
     }
 }
-
 esp_err_t app_audio_debug_init(void)
 {
     if (s_task != NULL) return ESP_OK;
@@ -165,14 +184,24 @@ esp_err_t app_audio_debug_init(void)
                  cfg.audio_debug_udp_target);
         return ESP_OK;
     }
-    s_stream = xStreamBufferCreate(STREAM_BYTES, DATAGRAM_BYTES);
+    /* Keep the 8 KiB stream buffer and this task's 4 KiB stack off the
+     * internal heap (BLOCKER A/B: the DVP controller re-allocates its
+     * internal DMA buffer on every 2选1 STREAMOFF/ON and lwIP needs
+     * headroom; every byte this tee holds internally is a byte the camera
+     * path fights for). PSRAM first; internal only as the fallback. */
+    s_stream = xStreamBufferCreateWithCaps(STREAM_BYTES, DATAGRAM_BYTES,
+                                           MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (s_stream == NULL) {
+        s_stream = xStreamBufferCreateWithCaps(STREAM_BYTES, DATAGRAM_BYTES,
+                                               MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+    }
     if (s_stream == NULL) {
         ESP_LOGW(TAG, "stream buffer alloc failed");
         return ESP_ERR_NO_MEM;
     }
     if (app_audio_add_frame_listener(on_mic_frame, NULL) != ESP_OK) {
         ESP_LOGW(TAG, "frame listener slot exhausted");
-        vStreamBufferDelete(s_stream);
+        vStreamBufferDeleteWithCaps(s_stream);
         s_stream = NULL;
         return ESP_ERR_NO_MEM;
     }
@@ -180,12 +209,20 @@ esp_err_t app_audio_debug_init(void)
     strlcpy(target_copy, cfg.audio_debug_udp_target, sizeof(target_copy));
     /* WAKE/CAMERA 2选1 (owner): pinned to CPU0. CPU1 runs the wake detector
      * at idle and the camera + dvp_task ~91 % when woken, so unpinned tasks
-     * landing there would saturate it. CPU0 has 30 %+ headroom. */
-    if (xTaskCreatePinnedToCore(audio_debug_task, "audio_dbg", 4096, target_copy, 2, &s_task, 0) != pdPASS) {
-        ESP_LOGW(TAG, "task create failed");
-        vStreamBufferDelete(s_stream);
-        s_stream = NULL;
-        return ESP_FAIL;
+     * landing there would saturate it. CPU0 has 30 %+ headroom. The TCB
+     * stays internal (pvPortMalloc inside); only the stack moves to PSRAM. */
+    if (xTaskCreatePinnedToCoreWithCaps(audio_debug_task, "audio_dbg", 4096,
+                                        target_copy, 2, &s_task, 0,
+                                        MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) != pdPASS) {
+        if (xTaskCreatePinnedToCoreWithCaps(audio_debug_task, "audio_dbg", 4096,
+                                            target_copy, 2, &s_task, 0,
+                                            MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT) != pdPASS) {
+            ESP_LOGW(TAG, "task create failed");
+            s_task = NULL;
+            vStreamBufferDeleteWithCaps(s_stream);
+            s_stream = NULL;
+            return ESP_FAIL;
+        }
     }
     return ESP_OK;
 }
