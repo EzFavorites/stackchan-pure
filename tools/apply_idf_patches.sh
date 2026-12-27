@@ -22,12 +22,20 @@ if [ -z "${IDF_PATH:-}" ]; then
     exit 1
 fi
 
-PATCH_FILE="${PWD}/patches/esp_wifi-5.5.4-wifi_netif-tx.patch"
+# Resolve the patch relative to this script, not ${PWD}: build.sh invokes this
+# from /project, but a caller that runs it from another cwd must still find it.
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+PATCH_FILE="${SCRIPT_DIR}/../patches/esp_wifi-5.5.4-wifi_netif-tx.patch"
 TARGET="${IDF_PATH}/components/esp_wifi/src/wifi_netif.c"
 # Pinned to the exact v5.5.4 source in espressif/idf:v5.5.4. A base image
 # upgrade must recompute BOTH hashes (see the note at the bottom).
 PRISTINE_MD5="3b9e4e5683a265f8793acc8a6c86d35c"
 PATCHED_MD5="e307b39ed651cbb6fb69fb9f8e562c02"
+
+if [ ! -f "${PATCH_FILE}" ]; then
+    echo "ERROR: ${PATCH_FILE} not found (patch file missing?)" >&2
+    exit 1
+fi
 
 if [ ! -f "${TARGET}" ]; then
     echo "ERROR: ${TARGET} not found (is IDF_PATH ${IDF_PATH} correct?)" >&2

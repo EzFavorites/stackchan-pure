@@ -69,6 +69,14 @@ ESP32-S3 只有 512 KiB 内部 SRAM（部分被 cache/外设/ROM 占用）。实
 
 **结论：不必裁 BT 静态。** 调小 MSYS/池子只省 PSRAM，不省内部 DRAM。boot 日志里 `ble` 点内部 free 的大降量（6.2u 基线 140→79 KiB）不是 libbt 静态（只有 0.2 KiB），而是**运行期**：controller 创建的 TCB+栈（默认内部 DRAM）+ 队列 + 内部池分配。若设备实测内部 free 仍不足，裁的是**任务栈**（`/tasks` HWM）而不是 BT 静态符号。
 
+### 5.2 WiFi TX 修复：sdkconfig 选项与 IDF 补丁必须成对
+
+`CONFIG_SPIRAM_TRY_ALLOCATE_WIFI_LWIP=y`（commit `2372aeb`）与 `patches/esp_wifi-5.5.4-wifi_netif-tx.patch`（commit `0f3d112`，强制 `esp_wifi_internal_tx` 走拷贝路径）**必须成对改动，禁止单独变更**：
+
+- 只开前者：WiFi MAC DMA 被指到 PSRAM pbuf，相机流下掉线（reason 2/205）。
+- 只去后者：mdns 流式发送回归 ENOMEM（`tx_by_ref` 路径不再拷贝）。
+- 任何 sdkconfig.defaults / IDF base-image 变更必须同时重算 `tools/apply_idf_patches.sh` 的 `PRISTINE_MD5`/`PATCHED_MD5`，并保留此成对关系。
+
 
 ## 6. 构建期守卫
 `tools/check_mem_budget.py`（host 端 python3，由 `build.sh` 在 `build` 成功后调用）：

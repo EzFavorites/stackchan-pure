@@ -200,7 +200,10 @@ if [ "$COMPILES" = 1 ]; then
         idf.py "$@"
     ' _ "$@"
 else
-    # Non-compiling invocations (menuconfig, size, clean, ...) run idf.py as-is.
+    # Non-compiling invocations (clean, fullclean, monitor, gdb, erase-flash,
+    # ...) run idf.py as-is. menuconfig/size/size-components/size-files are
+    # COMPILES=1: they drive a configure or the `all` target, so they need the
+    # patches applied first.
     docker_run idf.py "$@"
 fi
 
