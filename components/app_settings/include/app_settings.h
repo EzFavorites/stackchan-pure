@@ -80,6 +80,12 @@ bool app_settings_current_token(char *out, size_t cap);
 
 esp_err_t app_settings_get(app_settings_t *out);
 
+/// True once a STACKCHAN.RON has actually been read from the SD (or
+/// persisted to it). False on a settings-unreadable boot: `app_settings_get()`
+/// then still returns ESP_OK, but with the compile-time defaults, so callers
+/// that must act only on a *confirmed* persisted value (the servo master
+/// switch at boot) test this separately instead of trusting ESP_OK.
+bool app_settings_loaded(void);
 /// Render the cached configuration as Settings JSON. When `redact` is
 /// true, non-empty secrets are replaced by "***" (GET /settings).
 /// Caller frees the returned heap string.

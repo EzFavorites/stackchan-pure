@@ -165,6 +165,35 @@ static void test_grace(void)
     check(!head_in_grace(0xFFF5u, 5u), "grace wrap inactive after deadline");
 }
 
+/* ---- Step window: bounded speed + proportional move time --------- */
+static void test_step_window(void)
+{
+    uint16_t t_ms, speed;
+    const float cpd = 1023.0f / 300.0f;   /* BSP_SERVO_COUNTS_PER_DEGREE */
+
+    /* Small step: min time, speed = max_v * counts/50, at least 1. */
+    head_step_window(0.5f, 80.0f, 40u, cpd, &t_ms, &speed);
+    check(t_ms == 40u, "step window small step uses min move time");
+    check(speed >= 1u, "step window speed nonzero");
+    check((float)speed <= 80.0f * cpd / 50.0f + 1.0f,
+          "step window speed <= profile cap");
+
+    /* Big 45° jump: spread over t = d/v, capped at HEAD_MOVE_TIME_MAX_MS. */
+    head_step_window(45.0f, 80.0f, 40u, cpd, &t_ms, &speed);
+    check(t_ms > 40u, "step window big step spreads over move time");
+    check(t_ms <= HEAD_MOVE_TIME_MAX_MS, "step window move time capped");
+    check((float)t_ms >= 45.0f / 80.0f * 1000.0f - 1.0f,
+          "step window move time >= d/v");
+
+    /* Zero speed / zero delta never yields 0 moving_speed (SCSCL 0 = max). */
+    head_step_window(0.0f, 80.0f, 40u, cpd, &t_ms, &speed);
+    check(speed >= 1u, "step window zero delta speed still nonzero");
+    check(t_ms == 40u, "step window zero delta min time");
+
+    /* Non-finite inputs fall back to the minimum (safe) window. */
+    head_step_window(NAN, 80.0f, 40u, cpd, &t_ms, &speed);
+    check(t_ms == 40u && speed >= 1u, "step window nan delta safe");
+}
 int main(void)
 {
     test_s_curve_limits();
@@ -174,6 +203,7 @@ int main(void)
     test_idle_target();
     test_idle_interval();
     test_grace();
+    test_step_window();
     if (failures) {
         printf("head_planner: %d FAILURES\n", failures);
         return 1;

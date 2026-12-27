@@ -501,7 +501,17 @@ static void head_task(void *arg)
                            (int32_t)(now - s_last_sent_ms) >= (int32_t)HEAD_CMD_PERIOD_MS;
         bool need_write = !settled && (pose_moved || !s_last_sent_valid) && cadence_due;
         if (need_write) {
-            esp_err_t we = bsp_servo_set_pose_timed(pan, tilt, HEAD_CMD_MOVE_TIME_MS, 0);
+            /* Speed-limit the write from the planner's own profile and the
+             * actual step: a nonzero SCSCL moving_speed (0 = max, the dash)
+             * plus a proportional move window for a big step. */
+            uint16_t move_ms, move_speed;
+            float step_pan = pan - s_last_sent_pan;
+            float step_tilt = tilt - s_last_sent_tilt;
+            float step = fabsf(step_pan) > fabsf(step_tilt) ? fabsf(step_pan)
+                                                             : fabsf(step_tilt);
+            head_step_window(step, prof->max_v, HEAD_CMD_MOVE_TIME_MS,
+                             BSP_SERVO_COUNTS_PER_DEGREE, &move_ms, &move_speed);
+            esp_err_t we = bsp_servo_set_pose_timed(pan, tilt, move_ms, move_speed);
             if (we == ESP_OK) {
                 s_last_sent_valid = true;
                 s_last_sent_pan = pan;

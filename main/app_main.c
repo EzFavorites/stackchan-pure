@@ -240,7 +240,15 @@ void app_main(void)
      * planner anchor ~18° off on this unit (single big correction sweep). */
     {
         app_settings_t *hcfg = (app_settings_t *)malloc(sizeof(app_settings_t));
-        bool cfg_ok = hcfg != NULL && app_settings_get(hcfg) == ESP_OK;
+        /* Settings are "ok" only when a STACKCHAN.RON was actually read
+         * from the SD. app_settings_get() returns ESP_OK with the
+         * compile-time defaults even on an SD-less boot, so trusting its
+         * status alone would enable the servo head with default trims on a
+         * unit whose persisted trims differ (boot anchor at the wrong
+         * pose). Require the persisted-confirm flag: the fail-safe below
+         * must actually run when the RON is absent/unreadable. */
+        bool cfg_ok = hcfg != NULL && app_settings_loaded() &&
+                      app_settings_get(hcfg) == ESP_OK;
         if (!cfg_ok) {
             /* Fail-safe (settings unreadable: SD missing / init failed):
              * never keep the head's default-on master switch or raise the

@@ -80,6 +80,21 @@ void head_idle_target(float cur_pan, float cur_tilt, int dir,
 /* Pick the next idle interval (ms) uniformly in [min_ms, max_ms]. */
 uint32_t head_idle_interval(uint32_t min_ms, uint32_t max_ms,
                             uint32_t (*rand)(void));
+/* SCSCL move window for one timed pose write, derived from the step the
+ * planner actually asked for. The servo must not be asked to cover
+ * `delta_deg` faster than `max_v` deg/s even when a target jump slips
+ * through (a wrong trim, a stall re-anchor, an SD-less boot): a big step
+ * is spread over a proportional `move_time_ms` and capped by a nonzero
+ * `moving_speed` (0 in SCSCL means MAXIMUM speed — that is the full-speed
+ * dash that sags the rail and drops the USB-Serial link). Fills
+ * `*move_time_ms` (>= min_ms, <= HEAD_MOVE_TIME_MAX_MS) and
+ * `*moving_speed` (counts per 20 ms, >= 1). */
+#define HEAD_MOVE_TIME_MAX_MS 2000u
+#define HEAD_MOVE_SPEED_MIN_COUNTS 1u
+
+void head_step_window(float delta_deg, float max_v, uint16_t min_ms,
+                      float counts_per_degree,
+                      uint16_t *move_time_ms, uint16_t *moving_speed);
 
 /* True while `now` is inside the boot/wake grace window. */
 static inline bool head_in_grace(uint32_t now, uint32_t grace_until)

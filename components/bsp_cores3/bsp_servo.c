@@ -27,8 +27,16 @@
 #define SCSCL_PRESENT_VOLTAGE   62
 #define SCSCL_PRESENT_TEMPERATURE 63
 #define SCSCL_MOVING            66
+/* SCSCL move window for a goal write (20 ms ≈ one head planner tick). */
 #define SCS_MOVE_TIME_MS        20
-#define SCS_MOVE_SPEED          0
+/* SCSCL moving_speed in counts per 20 ms. 0 means MAXIMUM speed — the servo
+ * then races to the goal, which sags the rail and can drop the USB-Serial
+ * link (the boot log's old full-speed power-up dash). A nonzero value caps
+ * the rate, so a goal that is far from the present position (a wrong trim,
+ * a stall re-anchor, an SD-less boot) still arrives at a limited speed.
+ * 3 counts/20 ms ≈ 150 counts/s ≈ 44 deg/s on the 1023/300 map — well
+ * above the idle profile (20 deg/s) but far below max speed. */
+#define SCS_MOVE_SPEED          3
 #define SCS_READ_TIMEOUT_MS     30
 
 #define SCS_POS_CENTER          512.0f
@@ -378,6 +386,10 @@ esp_err_t bsp_servo_set_pose_timed(float pan_deg, float tilt_deg,
     if (pan_deg >  PAN_LIMIT_DEG) pan_deg =  PAN_LIMIT_DEG;
     if (tilt_deg < -TILT_LIMIT_DEG) tilt_deg = -TILT_LIMIT_DEG;
     if (tilt_deg >  TILT_LIMIT_DEG) tilt_deg =  TILT_LIMIT_DEG;
+
+    /* 0 in SCSCL means MAXIMUM speed — the full-speed dash. Never let a
+     * caller race the servo: clamp it to the bounded SCS_MOVE_SPEED. */
+    if (moving_speed == 0) moving_speed = SCS_MOVE_SPEED;
 
     uint16_t yaw = angle_to_raw(pan_deg, s_pan_trim_deg);
     uint16_t pitch = angle_to_raw(tilt_deg, s_tilt_trim_deg);

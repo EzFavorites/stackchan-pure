@@ -6,6 +6,8 @@
 #include <stddef.h>
 #include <stdint.h>
 
+/* Mirrors components/bsp_cores3/include/bsp_cores3.h. */
+#define BSP_SERVO_COUNTS_PER_DEGREE (1023.0f / 300.0f)
 typedef struct {
     bool enabled;
     uint8_t attempts;

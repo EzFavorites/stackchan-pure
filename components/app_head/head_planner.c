@@ -156,3 +156,35 @@ uint32_t head_idle_interval(uint32_t min_ms, uint32_t max_ms,
     uint32_t r = rand ? rand() : 0u;
     return min_ms + (r % (max_ms - min_ms + 1u));
 }
+void head_step_window(float delta_deg, float max_v, uint16_t min_ms,
+                      float counts_per_degree,
+                      uint16_t *move_time_ms, uint16_t *moving_speed)
+{
+    uint16_t t_ms = min_ms;
+    uint16_t speed = (uint16_t)HEAD_MOVE_SPEED_MIN_COUNTS;
+    if (delta_deg < 0.0f) delta_deg = -delta_deg;
+
+    /* Cap the servo speed by the profile: counts per 20 ms window.
+     * 1000 ms / 20 ms = 50 windows per second, so deg/s -> counts/20 ms
+     * divides by 50. */
+    if (isfinite(max_v) && max_v > 0.0f && isfinite(counts_per_degree) &&
+        counts_per_degree > 0.0f) {
+        float c = max_v * counts_per_degree / 50.0f;
+        if (c > (float)1000u) c = (float)1000u;
+        if (c < (float)HEAD_MOVE_SPEED_MIN_COUNTS) c = (float)HEAD_MOVE_SPEED_MIN_COUNTS;
+        speed = (uint16_t)c;
+    }
+
+    /* Spread a big step over a proportional window (t = d / v). */
+    if (isfinite(delta_deg) && delta_deg > 0.0f &&
+        isfinite(max_v) && max_v > 0.0f) {
+        float t = delta_deg / max_v * 1000.0f;
+        if (t < (float)min_ms) t = (float)min_ms;
+        if (t > (float)HEAD_MOVE_TIME_MAX_MS) t = (float)HEAD_MOVE_TIME_MAX_MS;
+        t_ms = (uint16_t)t;
+    }
+
+    if (move_time_ms) *move_time_ms = t_ms;
+    if (moving_speed) *moving_speed = speed;
+}
+

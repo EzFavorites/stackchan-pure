@@ -341,6 +341,11 @@ esp_err_t app_settings_init(void)
     return ESP_OK;
 }
 
+bool app_settings_loaded(void)
+{
+    return s_loaded;
+}
+
 bool app_settings_current_token(char *out, size_t cap)
 {
     if (out == NULL || cap == 0) return false;

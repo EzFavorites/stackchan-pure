@@ -45,6 +45,11 @@ extern "C" {
 #define BSP_SERVO_BAUD         1000000
 #define BSP_SERVO_YAW_ID       1
 #define BSP_SERVO_PITCH_ID     2
+/* SCSCL encoder counts per degree of head motion (1023 counts / 300 deg).
+ * The head planner uses it to turn a deg/s profile limit into an SCSCL
+ * moving_speed (counts per 20 ms) so a timed write is never asked to move
+ * faster than the planner's own velocity cap. */
+#define BSP_SERVO_COUNTS_PER_DEGREE (1023.0f / 300.0f)
 
 #define BSP_LCD_WIDTH          320
 #define BSP_LCD_HEIGHT         240
