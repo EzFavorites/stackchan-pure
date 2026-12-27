@@ -91,6 +91,13 @@ esp_err_t bsp_servo_anchor_at_boot(void)
     head_fakes.anchor_calls++;
     head_fakes.torque_on = true;
     head_fakes.initialized = true;
+    /* The anchor's goal write must use time control (speed 0): a nonzero
+     * moving_speed would override the move_time and could dash. The anchor is
+     * modelled separately from the pose path (it does not increment
+     * pose_calls) — the boot-hold test asserts pose_calls==0 during boot.
+     * 20 ms is SCS_MOVE_TIME_MS (bsp_servo.c, not compiled here). */
+    head_fakes.last_move_time_ms = 20;
+    head_fakes.last_moving_speed = 0;
     return ESP_OK;
 }
 
@@ -254,6 +261,8 @@ static void test_boot_hold_no_idle_drift(void)
     CHECK(head_fakes.anchor_calls == 1);
     CHECK(head_fakes.torque_on == true);
     CHECK(head_fakes.pose_calls == 0);   /* NO timed write to a random pose */
+    /* The anchor's goal write uses time control (speed 0). */
+    CHECK(head_fakes.last_moving_speed == 0);
 
     /* The planner must be anchored to the actual pose, not (0,0). */
     CHECK(fabsf(s_pan.pos - 20.0f) < 0.01f);
@@ -264,7 +273,7 @@ static void test_boot_hold_no_idle_drift(void)
         test_advance_ms(20);
         CHECK(test_task_run_once() == 1);
     }
-    CHECK(head_fakes.pose_calls == 0);
+    CHECK(head_fakes.pose_calls == 0);   /* no drift write before command */
     CHECK(fabsf(s_pan.pos - 20.0f) < 0.01f);
     CHECK(fabsf(s_tilt.pos - 10.0f) < 0.01f);
     CHECK(head_fakes.anchor_calls == 1);   /* anchor ran exactly once */
@@ -276,7 +285,7 @@ static void test_boot_hold_no_idle_drift(void)
         test_advance_ms(20);
         CHECK(test_task_run_once() == 1);
     }
-    CHECK(head_fakes.pose_calls == 0);
+    CHECK(head_fakes.pose_calls == 0);   /* still no drift write before command */
     CHECK(fabsf(s_pan.pos - 20.0f) < 0.01f);
     CHECK(fabsf(s_tilt.pos - 10.0f) < 0.01f);
 
@@ -287,8 +296,13 @@ static void test_boot_hold_no_idle_drift(void)
         test_advance_ms(20);
         CHECK(test_task_run_once() == 1);
     }
-    CHECK(head_fakes.pose_calls > pc);     /* motion resumed after command */
-    CHECK(head_fakes.last_pan > 20.0f);    /* moving toward +35°, not random */
+    CHECK(head_fakes.pose_calls > pc);
+    CHECK(head_fakes.last_pan > 20.0f);
+    /* The commanded writes use time control: speed 0 and a move window that
+     * covers the step (never a fixed small constant, never a nonzero speed). */
+    CHECK(head_fakes.last_moving_speed == 0);
+    CHECK(head_fakes.last_move_time_ms >= HEAD_CMD_MOVE_TIME_MS);
+    CHECK(head_fakes.last_move_time_ms <= HEAD_MOVE_TIME_MAX_MS);
     CHECK(s_mutex_held == 0);
 }
 

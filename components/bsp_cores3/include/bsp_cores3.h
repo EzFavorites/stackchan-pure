@@ -45,11 +45,9 @@ extern "C" {
 #define BSP_SERVO_BAUD         1000000
 #define BSP_SERVO_YAW_ID       1
 #define BSP_SERVO_PITCH_ID     2
-/* SCSCL encoder counts per degree of head motion (1023 counts / 300 deg).
- * The head planner uses it to turn a deg/s profile limit into an SCSCL
- * moving_speed (counts per 20 ms) so a timed write is never asked to move
- * faster than the planner's own velocity cap. */
-#define BSP_SERVO_COUNTS_PER_DEGREE (1023.0f / 300.0f)
+/* SCSCL addr 44 "Running time" bounds the goal-write rate (ms) when addr 46
+ * "Running speed" is 0 (time control). The head planner passes the move
+ * window via head_step_window(); it never computes an SCSCL speed. */
 
 #define BSP_LCD_WIDTH          320
 #define BSP_LCD_HEIGHT         240
@@ -172,13 +170,12 @@ esp_err_t bsp_servo_anchor_at_boot(void);
 esp_err_t bsp_servo_set_pose(float pan_deg, float tilt_deg);
 
 /// Command pan/tilt with an explicit SCSCL move-time + moving-speed window.
-/// `move_time_ms` is the servo's trapezoidal move duration (0 = use the
-/// servo's own speed register; a nonzero value makes the servo arrive at
-/// the goal after that time). `moving_speed` is the max speed in
-/// counts-per-20ms (0 = maximum speed — do NOT use for smooth motion, the
-/// planner maps its own velocity). The head planner issues these at
-/// ~20–25 Hz with move_time ≈ 1.5–2× the send period so consecutive goals
-/// blend into a continuous smooth move (no 50 Hz max-speed twitch).
+/// `move_time_ms` is the servo's goal-write bound (SCSCL addr 44 "Running
+/// time"); `moving_speed` (addr 46 "Running speed") must be 0 for time
+/// control — a nonzero speed overrides the time bound entirely. The firmware
+/// always sends 0: the head planner passes a proportional `move_time_ms`
+/// (t = d / v from head_step_window) so the servo reaches the goal at its
+/// own velocity limit instead of a fixed move window.
 esp_err_t bsp_servo_set_pose_timed(float pan_deg, float tilt_deg,
                                    uint16_t move_time_ms, uint16_t moving_speed);
 

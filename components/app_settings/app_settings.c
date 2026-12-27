@@ -16,6 +16,11 @@ static const char *TAG = "app/settings";
 #define REDACTED "***"
 #define RON_BUF_SIZE 4096
 #define JSON_BUF_SIZE 4096
+/* Transient SD mount/read retry at boot (M2): a single flaky read must not
+ * permanently disable the head. A genuinely-absent card still fails every
+ * attempt and falls through to the boot fail-safe. */
+#define SETTINGS_READ_RETRIES    3
+#define SETTINGS_RETRY_DELAY_MS  100
 
 static app_settings_t s_cfg;
 static SemaphoreHandle_t s_lock;
@@ -328,13 +333,26 @@ esp_err_t app_settings_init(void)
     char *text = calloc(1, RON_BUF_SIZE);
     if (text == NULL) return ESP_ERR_NO_MEM;
 
-    if (bsp_sd_read_text(BSP_SD_CONFIG_PATH, text, RON_BUF_SIZE, NULL) == ESP_OK) {
+    /* A transient SD mount/read failure at boot must not permanently disable
+     * the head: retry the read a few times before declaring the settings
+     * unreadable. A genuinely absent card still fails fast (the mount call
+     * returns without success each attempt) and the boot fail-safe then runs. */
+    esp_err_t rerr = ESP_FAIL;
+    for (int attempt = 0; attempt < SETTINGS_READ_RETRIES; ++attempt) {
+        rerr = bsp_sd_read_text(BSP_SD_CONFIG_PATH, text, RON_BUF_SIZE, NULL);
+        if (rerr == ESP_OK) break;
+        if (attempt + 1 < SETTINGS_READ_RETRIES) {
+            vTaskDelay(pdMS_TO_TICKS(SETTINGS_RETRY_DELAY_MS));
+        }
+    }
+    if (rerr == ESP_OK) {
         settings_parse_ron(text, &s_cfg);
         ESP_LOGI(TAG, "loaded %s (ssid='%s' hostname='%s' volume=%d%%)",
                  BSP_SD_CONFIG_PATH, s_cfg.ssid, s_cfg.hostname, s_cfg.volume_pct);
         s_loaded = true;
     } else {
-        ESP_LOGW(TAG, "%s unavailable; using defaults", BSP_SD_CONFIG_PATH);
+        ESP_LOGW(TAG, "%s unavailable after %d attempt(s); using defaults",
+                 BSP_SD_CONFIG_PATH, SETTINGS_READ_RETRIES);
         s_loaded = false;
     }
     free(text);

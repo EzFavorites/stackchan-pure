@@ -501,17 +501,17 @@ static void head_task(void *arg)
                            (int32_t)(now - s_last_sent_ms) >= (int32_t)HEAD_CMD_PERIOD_MS;
         bool need_write = !settled && (pose_moved || !s_last_sent_valid) && cadence_due;
         if (need_write) {
-            /* Speed-limit the write from the planner's own profile and the
-             * actual step: a nonzero SCSCL moving_speed (0 = max, the dash)
-             * plus a proportional move window for a big step. */
-            uint16_t move_ms, move_speed;
+            /* Time-control SCSCL write: send moving_speed 0 and let addr 44
+             * "Running time" bound the goal-write rate to the planner's own
+             * per-step velocity (t = d / v in head_step_window). The planner
+             * already caps velocity per tick in head_axis_step. */
+            uint16_t move_ms;
             float step_pan = pan - s_last_sent_pan;
             float step_tilt = tilt - s_last_sent_tilt;
             float step = fabsf(step_pan) > fabsf(step_tilt) ? fabsf(step_pan)
                                                              : fabsf(step_tilt);
-            head_step_window(step, prof->max_v, HEAD_CMD_MOVE_TIME_MS,
-                             BSP_SERVO_COUNTS_PER_DEGREE, &move_ms, &move_speed);
-            esp_err_t we = bsp_servo_set_pose_timed(pan, tilt, move_ms, move_speed);
+            head_step_window(step, prof->max_v, HEAD_CMD_MOVE_TIME_MS, &move_ms);
+            esp_err_t we = bsp_servo_set_pose_timed(pan, tilt, move_ms, 0);
             if (we == ESP_OK) {
                 s_last_sent_valid = true;
                 s_last_sent_pan = pan;
@@ -535,6 +535,7 @@ static void head_task(void *arg)
 
         /* ---- auto torque release after idle ---- */
         if (s_auto_release_ms > 0 && !s_torque_off && settled && !s_needs_sync &&
+            s_commanded &&
             (int32_t)(now - s_last_cmd_ms) >= (int32_t)s_auto_release_ms) {
             esp_err_t te = bsp_servo_set_torque(false);
             if (te == ESP_OK) {
@@ -778,6 +779,7 @@ void app_head_set_offsets(float yaw_offset_deg, float tilt_offset_deg)
     s_off_yaw = yaw_offset_deg;
     s_off_tilt = tilt_offset_deg;
     s_last_sent_valid = false;
+    s_commanded = false;
     xSemaphoreGive(s_lock);
 }
 
@@ -872,7 +874,8 @@ void app_head_reset(void)
     s_last_goal_tilt = 0.0f;
     s_last_cmd_ms = now_ms();
     /* The planner anchor is unknown after a reset: re-read the encoders
-     * before writing neutral instead of assuming we are already there. */
+     * before writing neutral instead of assuming we are already there. Reset
+     * is itself a command (return to neutral) so s_commanded stays true. */
     s_needs_sync = true;
     s_sync_retry_ticks = 0;
     xSemaphoreGive(s_lock);

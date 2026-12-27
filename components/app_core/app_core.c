@@ -133,7 +133,7 @@ static void on_body_touch(uint8_t left, uint8_t centre, uint8_t right)
 esp_err_t app_core_init(void)
 {
     app_settings_t cfg;
-    if (app_settings_get(&cfg) == ESP_OK) {
+    if (app_settings_loaded() && app_settings_get(&cfg) == ESP_OK) {
         app_head_set_auto_torque_release_ms(cfg.auto_torque_release_ms);
         bsp_servo_set_trims(cfg.pan_trim_deg, cfg.tilt_trim_deg);
         app_head_set_enabled(cfg.servo_enabled);
@@ -387,7 +387,7 @@ esp_err_t app_core_play_dance_json(const char *body)
 esp_err_t app_core_apply_settings(void)
 {
     app_settings_t cfg;
-    if (app_settings_get(&cfg) == ESP_OK) {
+    if (app_settings_loaded() && app_settings_get(&cfg) == ESP_OK) {
         app_head_set_auto_torque_release_ms(cfg.auto_torque_release_ms);
         bsp_servo_set_trims(cfg.pan_trim_deg, cfg.tilt_trim_deg);
         app_head_set_enabled(cfg.servo_enabled);

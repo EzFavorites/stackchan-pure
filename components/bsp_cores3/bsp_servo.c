@@ -29,14 +29,11 @@
 #define SCSCL_MOVING            66
 /* SCSCL move window for a goal write (20 ms ≈ one head planner tick). */
 #define SCS_MOVE_TIME_MS        20
-/* SCSCL moving_speed in counts per 20 ms. 0 means MAXIMUM speed — the servo
- * then races to the goal, which sags the rail and can drop the USB-Serial
- * link (the boot log's old full-speed power-up dash). A nonzero value caps
- * the rate, so a goal that is far from the present position (a wrong trim,
- * a stall re-anchor, an SD-less boot) still arrives at a limited speed.
- * 3 counts/20 ms ≈ 150 counts/s ≈ 44 deg/s on the 1023/300 map — well
- * above the idle profile (20 deg/s) but far below max speed. */
-#define SCS_MOVE_SPEED          3
+/* The servo runs in time-control mode: moving_speed is always 0, so addr 44
+ * "Running time" (sent as SCS_MOVE_TIME_MS) governs the rate. A nonzero
+ * moving_speed would override the time field and its unit (addr 46 "Running
+ * speed") is not the firmware's counts/20 ms — the device-measured v=5 is
+ * ~20°/s, neither the wiki "Step/s" nor the code's old 44°/s estimate. */
 #define SCS_READ_TIMEOUT_MS     30
 
 #define SCS_POS_CENTER          512.0f
@@ -244,8 +241,7 @@ esp_err_t bsp_servo_anchor_at_boot(void)
     }
     HW_LOGI("servo", "anchor_at_boot: torque off, encoders pan=%.1f tilt=%.1f",
             pan, tilt);
-    esp_err_t we = bsp_servo_set_pose_timed(pan, tilt, SCS_MOVE_TIME_MS,
-                                            SCS_MOVE_SPEED);
+    esp_err_t we = bsp_servo_set_pose_timed(pan, tilt, SCS_MOVE_TIME_MS, 0);
     if (we != ESP_OK) {
         HW_LOGW("servo", "anchor_at_boot: goal write failed: %s",
                 esp_err_to_name(we));
@@ -366,8 +362,7 @@ esp_err_t bsp_servo_read_status(bsp_servo_status_t *out)
 
 esp_err_t bsp_servo_set_pose(float pan_deg, float tilt_deg)
 {
-    return bsp_servo_set_pose_timed(pan_deg, tilt_deg, SCS_MOVE_TIME_MS,
-                                    SCS_MOVE_SPEED);
+    return bsp_servo_set_pose_timed(pan_deg, tilt_deg, SCS_MOVE_TIME_MS, 0);
 }
 
 esp_err_t bsp_servo_set_pose_timed(float pan_deg, float tilt_deg,
@@ -387,9 +382,9 @@ esp_err_t bsp_servo_set_pose_timed(float pan_deg, float tilt_deg,
     if (tilt_deg < -TILT_LIMIT_DEG) tilt_deg = -TILT_LIMIT_DEG;
     if (tilt_deg >  TILT_LIMIT_DEG) tilt_deg =  TILT_LIMIT_DEG;
 
-    /* 0 in SCSCL means MAXIMUM speed — the full-speed dash. Never let a
-     * caller race the servo: clamp it to the bounded SCS_MOVE_SPEED. */
-    if (moving_speed == 0) moving_speed = SCS_MOVE_SPEED;
+    /* `moving_speed` is always 0 here (time control): a nonzero value would
+     * override the move_time bound above, and the firmware never needs the
+     * speed field. No clamp — passing 0 is the contract. */
 
     uint16_t yaw = angle_to_raw(pan_deg, s_pan_trim_deg);
     uint16_t pitch = angle_to_raw(tilt_deg, s_tilt_trim_deg);
