@@ -191,6 +191,12 @@ if [ "$COMPILES" = 1 ]; then
         set -euo pipefail
         idf.py reconfigure
         bash /project/tools/apply_managed_patches.sh
+        # IDF source patch: /opt/esp/idf is part of the container image and
+        # pristine at the start of every docker_run (fresh container), so the
+        # apply script is idempotent by content hash. Must run after
+        # reconfigure and before the build so the compiled wifi_netif.c
+        # carries the tx_by_ref->copy fix.
+        bash /project/tools/apply_idf_patches.sh
         idf.py "$@"
     ' _ "$@"
 else

@@ -1,0 +1,24 @@
+--- a/components/esp_wifi/src/wifi_netif.c	2026-12-27 00:00:00.000000000 +0800
++++ b/components/esp_wifi/src/wifi_netif.c	2026-12-27 00:00:00.000000000 +0800
+@@ -69,11 +69,17 @@
+ static esp_err_t wifi_transmit_wrap(void *h, void *buffer, size_t len, void *netstack_buf)
+ {
+     wifi_netif_driver_t driver = h;
+-#if CONFIG_SPIRAM_TRY_ALLOCATE_WIFI_LWIP && !CONFIG_SPIRAM_IGNORE_NOTFOUND
+-    return esp_wifi_internal_tx_by_ref(driver->wifi_if, buffer, len, netstack_buf);
+-#else
++    /* stackchan: always copy into the driver's TX buffer instead of
++     * passing the lwIP pbuf to the MAC by reference. With
++     * CONFIG_SPIRAM_TRY_ALLOCATE_WIFI_LWIP=y the pbuf is allocated in
++     * PSRAM, and the tx_by_ref path makes the WiFi MAC DMA read it
++     * directly; under camera DVP + display-blit PSRAM load that DMA
++     * starves, producing reason 2 / 205 disconnects. Copying first keeps
++     * the MAC DMA off PSRAM (internal static TX buffer) while the pbuf
++     * still lives in PSRAM, and the static-TX pool means no runtime
++     * malloc -> no mdns ERR_MEM. */
++    (void)netstack_buf;
+     return esp_wifi_internal_tx(driver->wifi_if, buffer, len);
+-#endif
+ }
+ 
+ static esp_err_t wifi_driver_start(esp_netif_t * esp_netif, void * args)
