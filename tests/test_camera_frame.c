@@ -252,6 +252,31 @@ static void test_pace_steady_state_15fps(void)
         if (p.process) processed++;
     }
     check(processed == 15u, "pace: 15 processed frames per 1000 ms");
+
+    /* Long run (50 s of 20 FPS arrivals): 746 processed out of 1000, mean
+     * interval ~67.0 ms. Gaps are not a strict >= 67 ms spacing (they
+     * alternate 50 ms and 100 ms), which is the documented schedule
+     * behaviour. */
+    slot = CAMERA_PACE_NO_SLOT;
+    processed = 0;
+    uint32_t first = 0, last = 0;
+    for (uint32_t i = 0; i < 1000u; ++i) {
+        uint32_t t = 50u * i;
+        camera_pace_t p = camera_frame_pace(t, slot,
+                                            CAMERA_PACE_MIN_INTERVAL_MS, false);
+        slot = p.slot;
+        if (!p.process) continue;
+        if (processed == 0) first = t;
+        last = t;
+        processed++;
+    }
+    check(processed == 746u, "pace: 746 of 1000 arrivals processed (15 FPS)");
+    /* Mean interval: span / (processed - 1) ≈ 67.0 ms; assert the
+     * 66.9..67.2 ms band so a schedule that drifted to 10 FPS (100 ms) or
+     * 20 FPS (50 ms) fails. */
+    double mean_ms = (double)(last - first) / (double)(processed - 1u);
+    check(mean_ms >= 66.9 && mean_ms <= 67.2,
+          "pace: mean processed interval ~67.0 ms");
 }
 
 int main(void)

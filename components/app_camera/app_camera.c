@@ -81,18 +81,19 @@ static tracker_scratch_t *s_tracker_scratch;
 
 /* HW trace: per-segment frame-loop timings (esp_timer µs, sums+maxes,
  * one [hw]camera line every 32 PROCESSED frames). Segments: fetch (incl. the
- * DQBUF wait, taken on every arrival at sensor rate), blit, track
- * (tracker+cascade+head pose), pub (engage+perception publish), interval
- * (start-to-start of consecutive frames that passed the 15 FPS pace gate, so
- * its mean is ~67 ms, not the ~50 ms arrival period). `skips` counts the
- * arrivals released without consumer work. ~100 B internal .bss. */
+ * DQBUF wait, taken on every arrival at sensor rate and averaged over
+ * `arrivals` so it stays comparable with the pre-pacing baseline), blit,
+ * track (tracker+cascade+head pose), pub (engage+perception publish),
+ * interval (start-to-start of consecutive frames that passed the 15 FPS pace
+ * gate, so its mean is ~67 ms, not the ~50 ms arrival period). `skips` counts
+ * the arrivals released without consumer work. ~100 B internal .bss. */
 static struct {
     int64_t fetch_sum, fetch_max;
     int64_t blit_sum, blit_max;
     int64_t track_sum, track_max;
     int64_t pub_sum, pub_max;
     int64_t int_sum, int_max;
-    uint32_t n, fails, skips;
+    uint32_t n, fails, skips, arrivals;
 } s_perf;
 static int64_t s_prev_frame_us;
 /* Consumer pacing schedule slot (see camera_pace.h): the earliest
@@ -325,6 +326,7 @@ static void camera_task(void *arg)
         esp_err_t err = bsp_camera_fetch(&data, &len, &w, &h, &fmt);
         {
             int64_t us = esp_timer_get_time() - t_fetch0;
+            s_perf.arrivals++;
             s_perf.fetch_sum += us;
             if (us > s_perf.fetch_max) s_perf.fetch_max = us;
         }
@@ -581,7 +583,7 @@ static void camera_task(void *arg)
                     " track=%lu/%lu pub=%lu/%lu fails=%lu skip=%lu hwm=%u",
                     (unsigned long)(s_perf.int_sum / s_perf.n),
                     (unsigned long)s_perf.int_max,
-                    (unsigned long)(s_perf.fetch_sum / s_perf.n),
+                    (unsigned long)(s_perf.fetch_sum / s_perf.arrivals),
                     (unsigned long)s_perf.fetch_max,
                     (unsigned long)(s_perf.blit_sum / s_perf.n),
                     (unsigned long)s_perf.blit_max,
@@ -594,6 +596,7 @@ static void camera_task(void *arg)
                     (unsigned)uxTaskGetStackHighWaterMark(s_task));
             s_perf.n = 0;
             s_perf.skips = 0;
+            s_perf.arrivals = 0;
             s_perf.fetch_sum = s_perf.fetch_max = 0;
             s_perf.blit_sum = s_perf.blit_max = 0;
             s_perf.track_sum = s_perf.track_max = 0;
