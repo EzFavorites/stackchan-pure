@@ -266,7 +266,7 @@ esp_err_t h_factory_reset(httpd_req_t *req)
 }
 
 /* POST /firmware/update — mirrors Rust handle_post_firmware_update order:
- *   409 in-flight -> 503 OTA disabled -> 401 always-auth -> 413 cap -> 400 truncated
+ *   401 always-auth -> 409 in-flight -> 503 OTA disabled -> 413 cap -> 400 truncated
  *   -> 200 verified+flashed (then soft reset 200 ms later). */
 esp_err_t h_firmware_update(httpd_req_t *req)
 {
