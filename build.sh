@@ -212,7 +212,7 @@ fi
 # the host (the container mounts $PROJECT_DIR as /project, so build/ is
 # visible here). See docs/MEMORY.md.
 if [ "$COMPILES" = 1 ]; then
-    ELF="$PROJECT_DIR/build/stackchan_c.elf"
+    ELF="$PROJECT_DIR/build/stackchan-pure.elf"
     if [ -f "$ELF" ]; then
         python3 "$PROJECT_DIR/tools/check_mem_budget.py" "$ELF"
     else

@@ -79,7 +79,7 @@ app_boot_mark_boot_complete()
 ## 6. 待设备验证（需重新烧录）
 
 > 当前设备的 USB-Serial-JTAG 仍处于之前被拉挂的状态（`espflash` 无法连接），
-> 需拔插 USB 线或断电重启后烧录 `build/stackchan_c.bin`（0x1ae8e0）。
+> 需拔插 USB 线或断电重启后烧录 `build/stackchan-pure.bin`（0x1ae8e0）。
 > **2026-12-24 更新：当前无验收环境，以下设备端验证统一延后；代码按版本独立提交，
 > 后续验证发现问题时可按提交回退定位。**
 

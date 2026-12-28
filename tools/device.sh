@@ -396,7 +396,7 @@ cmd_flash() {
         "build/bootloader/bootloader.bin"
         "build/partition_table/partition-table.bin"
         "build/ota_data_initial.bin"
-        "build/stackchan_c.bin"
+        "build/stackchan-pure.bin"
     )
     local img
     for img in "${imgs[@]}"; do
@@ -415,7 +415,7 @@ parts = [
     (0x00000, "build/bootloader/bootloader.bin"),
     (0x08000, "build/partition_table/partition-table.bin"),
     (0x0D000, "build/ota_data_initial.bin"),
-    (0x20000, "build/stackchan_c.bin"),
+    (0x20000, "build/stackchan-pure.bin"),
 ]
 if os.path.isfile("build/srmodels/srmodels.bin"):
     # Wake-word models partition (0xE00000): flash in the SAME connection

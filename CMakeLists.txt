@@ -7,4 +7,4 @@ cmake_minimum_required(VERSION 3.16)
 # (xiaozhi-esp32 CoreS3 audio path + StackChan hardware HAL). The web
 # dashboard lives in ./web and is maintained in this repository.
 include($ENV{IDF_PATH}/tools/cmake/project.cmake)
-project(stackchan_c)
+project(stackchan-pure)

@@ -62,7 +62,7 @@ ESP32-S3 只有 512 KiB 内部 SRAM（部分被 cache/外设/ROM 占用）。实
 
 ### 5.1 BT/MSYS 归属核实结论（map 实证，2026-12-24 build）
 
-当前 `sdkconfig` 为 `CONFIG_BT_NIMBLE_MEM_ALLOC_MODE_EXTERNAL=y`。`build/stackchan_c.map` 逐行统计 `esp-idf/bt/*`（`libbt.a` + `libbtdm_app.a`）最终落位：
+当前 `sdkconfig` 为 `CONFIG_BT_NIMBLE_MEM_ALLOC_MODE_EXTERNAL=y`。`build/stackchan-pure.map` 逐行统计 `esp-idf/bt/*`（`libbt.a` + `libbtdm_app.a`）最终落位：
 
 - **PSRAM `.ext_ram`：≈19.8 KiB**（`0x3c18..`/`0x3c19..` = `.ext_ram.data`，`0x3c25..` = `.ext_ram.bss`，含 MSYS/HCI/ble_hs 池）。
 - **内部 `.dram0`：仅 ≈180 B**（`0x3fcaa…` 的少量 host `.data` 常量）。
@@ -81,7 +81,7 @@ ESP32-S3 只有 512 KiB 内部 SRAM（部分被 cache/外设/ROM 占用）。实
 ## 6. 构建期守卫
 `tools/check_mem_budget.py`（host 端 python3，由 `build.sh` 在 `build` 成功后调用）：
 
-1. 读 `build/stackchan_c.map` 的 `.dram0.data`/`.dram0.bss`/`.ext_ram.bss` 段头行（读实际地址，勿硬编码）→ **静态内部总量以段头行求和为准**（`.dram0.data + .dram0.bss`；含 `.rodata` 与预编译库静态，nm 命名行会漏，故不作为口径）。当前值 53.0 KiB。
+1. 读 `build/stackchan-pure.map` 的 `.dram0.data`/`.dram0.bss`/`.ext_ram.bss` 段头行（读实际地址，勿硬编码）→ **静态内部总量以段头行求和为准**（`.dram0.data + .dram0.bss`；含 `.rodata` 与预编译库静态，nm 命名行会漏，故不作为口径）。当前值 53.0 KiB。
 2. 该段头总和 `>56 KiB` fail；`≥52 KiB` 打 WARN（不 fail，提醒已近上限）。
 3. 同时用 `nm --print-size` 列出窗口内 B/D 符号作为参考（当前符号和 ≈42.9 KiB）。
 4. 窗口内 ≥4096 B 的符号，若不在 `INTERNAL_BIG_ALLOWLIST`（DMA 源缓冲白名单，默认仅 `band$0`）→ fail；白名单新增须写明理由。

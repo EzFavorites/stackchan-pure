@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
 """Build-time internal RAM budget guard for the StackChan C firmware.
 
-Parses build/stackchan_c.elf (via `nm --print-size`) plus build/stackchan_c.map
+Parses build/stackchan-pure.elf (via `nm --print-size`) plus build/stackchan-pure.map
 to enforce the static internal (.dram0.data + .dram0.bss) budget and the rule
 that no large static lives in internal DRAM unless it is a DMA buffer.
 
 Usage:
-    python3 tools/check_mem_budget.py [path/to/stackchan_c.elf]
+    python3 tools/check_mem_budget.py [path/to/stackchan-pure.elf]
 
 Exit code 0 = pass, 1 = budget violated, 2 = inputs unparsable. Never requires
 xtensa tooling; only `nm` (present on the host) and the link map.
@@ -90,8 +90,8 @@ def parse_symbols(elf_path: Path):
 
 
 def main(argv):
-    elf = Path(argv[0]) if argv else Path("build/stackchan_c.elf")
-    # idf.py writes <target>.map next to the elf (build/stackchan_c.map), not
+    elf = Path(argv[0]) if argv else Path("build/stackchan-pure.elf")
+    # idf.py writes <target>.map next to the elf (build/stackchan-pure.map), not
     # <elf>.map.
     map_path = elf.parent / (elf.stem + ".map")
     if not map_path.exists():

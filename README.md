@@ -53,7 +53,7 @@ docs/                    架构 / HTTP 契约 / 可靠性 / 迁移差距与验�
 依赖 Docker 与 `espressif/idf:v5.5.4` 镜像（Kiri / OrbStack / Docker Desktop 均可，脚本会自动探测 Docker CLI）：
 
 ```bash
-./build.sh build        # 编译固件，产出 build/stackchan_c.bin 等
+./build.sh build        # 编译固件，产出 build/stackchan-pure.bin 等
 ./build.sh menuconfig   # 可选：修改配置
 ```
 
