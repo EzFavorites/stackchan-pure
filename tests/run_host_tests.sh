@@ -5,6 +5,8 @@
 #   - WakeNet audio framing / ring       (wake_framer.c)
 #   - speech priority queue / eviction   (audio_queue.c)
 #   - sidecar 16k -> 24k TTS resampler   (audio_resample.c)
+#   - web bearer compare + auth policy table (app_web_auth.c)
+#   - auth static guards over components/ and web/src (test_auth_policy.sh)
 set -euo pipefail
 
 TESTS_DIR="$(cd "$(dirname "$0")" && pwd)"
@@ -107,6 +109,13 @@ echo "== desktop render =="
 echo "== desktop permission =="
 "$CC" -std=c11 -O2 -Wall -Wextra     -I"$FIRMWARE_DIR/components/app_desktop_ctrl/include"     "$TESTS_DIR/test_desktop_permission.c"     "$FIRMWARE_DIR/components/app_desktop_ctrl/desktop_permission.c"     -o "$OUT_DIR/test_desktop_permission"
 "$OUT_DIR/test_desktop_permission"
+echo "== web auth policy + bearer compare =="
+"$CC" -std=c11 -O2 -Wall -Wextra \
+    -I"$FIRMWARE_DIR/components/app_web/include" \
+    "$TESTS_DIR/test_web_auth.c" \
+    "$FIRMWARE_DIR/components/app_web/app_web_auth.c" \
+    -o "$OUT_DIR/test_web_auth"
+"$OUT_DIR/test_web_auth"
 
 echo "== desktop queue item =="
 "$CC" -std=c11 -O2 -Wall -Wextra     -I"$FIRMWARE_DIR/components/app_desktop/include"     "$TESTS_DIR/test_desktop_queue_item.c"     -o "$OUT_DIR/test_desktop_queue_item"
@@ -184,5 +193,7 @@ echo "== head lock (idempotent set_enabled + boot-hold contract) =="
 
 echo "== device ops (device.sh / serial_guard) =="
 "$TESTS_DIR/test_device_ops.sh"
+echo "== auth policy static guards =="
+"$TESTS_DIR/test_auth_policy.sh"
 
 echo "all host tests passed"
