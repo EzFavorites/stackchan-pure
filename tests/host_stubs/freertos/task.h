@@ -6,6 +6,14 @@
 BaseType_t xTaskCreate(TaskFunction_t pvTaskCode, const char *pcName,
                        uint32_t ulStackDepth, void *pvParameters,
                        UBaseType_t uxPriority, TaskHandle_t *pxCreatedTask);
+BaseType_t xTaskCreatePinnedToCoreWithCaps(TaskFunction_t pvTaskCode,
+                                           const char *pcName,
+                                           uint32_t ulStackDepth,
+                                           void *pvParameters,
+                                           UBaseType_t uxPriority,
+                                           TaskHandle_t *pxCreatedTask,
+                                           int xCoreID,
+                                           uint32_t uxMemoryCaps);
 void vTaskDelay(uint32_t ticks);
 
 /* Captured by xTaskCreate so the host test can drive head_task directly.
@@ -32,6 +40,21 @@ BaseType_t xTaskCreate(TaskFunction_t pvTaskCode, const char *pcName,
     s_test_task_arg = pvParameters;
     if (pxCreatedTask) *pxCreatedTask = (TaskHandle_t)1;
     return pdPASS;
+}
+
+BaseType_t xTaskCreatePinnedToCoreWithCaps(TaskFunction_t pvTaskCode,
+                                           const char *pcName,
+                                           uint32_t ulStackDepth,
+                                           void *pvParameters,
+                                           UBaseType_t uxPriority,
+                                           TaskHandle_t *pxCreatedTask,
+                                           int xCoreID,
+                                           uint32_t uxMemoryCaps)
+{
+    (void)xCoreID;
+    (void)uxMemoryCaps;
+    return xTaskCreate(pvTaskCode, pcName, ulStackDepth, pvParameters,
+                       uxPriority, pxCreatedTask);
 }
 
 void vTaskDelay(uint32_t ticks)

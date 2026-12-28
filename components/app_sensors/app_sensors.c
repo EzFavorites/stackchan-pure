@@ -5,7 +5,9 @@
 #include "esp_attr.h"
 #include <esp_log.h>
 #include <esp_timer.h>
+#include <esp_heap_caps.h>
 #include <freertos/FreeRTOS.h>
+#include <freertos/idf_additions.h>
 #include <freertos/semphr.h>
 #include <freertos/task.h>
 #include <string.h>
@@ -212,15 +214,19 @@ esp_err_t app_sensors_init(void)
      * (STAGED core split + priority — re-evaluate once the seven per-device
      * polls are merged into one sensor_hub task behind a FIFO I2C ticket
      * lock, as in the original Rust build.) */
-    BaseType_t ok = xTaskCreatePinnedToCore(
-        sensor_task, "sensors", 4096, NULL, 5, NULL, 0);
-    if (ok != pdPASS) {
-        vSemaphoreDelete(s_lock);
-        s_lock = NULL;
-        app_health_disable_channel(APP_CH_IMU);
-        app_health_disable_channel(APP_CH_AMBIENT);
-        app_health_disable_channel(APP_CH_POWER);
-        return ESP_ERR_NO_MEM;
+    /* Stack to PSRAM (fallback INTERNAL) so BLE's 56 KiB boot reserve holds:
+     * sensor probing runs I2C, no flash write. */
+    if (xTaskCreatePinnedToCoreWithCaps(sensor_task, "sensors", 4096, NULL, 5, NULL, 0,
+                                        MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) != pdPASS) {
+        if (xTaskCreatePinnedToCoreWithCaps(sensor_task, "sensors", 4096, NULL, 5, NULL, 0,
+                                            MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT) != pdPASS) {
+            vSemaphoreDelete(s_lock);
+            s_lock = NULL;
+            app_health_disable_channel(APP_CH_IMU);
+            app_health_disable_channel(APP_CH_AMBIENT);
+            app_health_disable_channel(APP_CH_POWER);
+            return ESP_ERR_NO_MEM;
+        }
     }
     s_started = true;
     ESP_LOGI(TAG, "sensor hub started");

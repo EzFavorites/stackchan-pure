@@ -7,7 +7,9 @@
 
 #include <esp_log.h>
 #include <esp_timer.h>
+#include <esp_heap_caps.h>
 #include <freertos/FreeRTOS.h>
+#include <freertos/idf_additions.h>
 #include <freertos/semphr.h>
 #include <freertos/task.h>
 #include <math.h>
@@ -703,8 +705,16 @@ esp_err_t app_head_init(void)
         bsp_servo_set_torque(false) == ESP_OK) {
         s_disabled_torque_dropped = true;
     }
-    if (xTaskCreate(head_task, "app_head", 4096, NULL, 5, &s_task) != pdPASS) {
-        return ESP_FAIL;
+    /* Stack to PSRAM (fallback INTERNAL) so BLE's 56 KiB boot reserve holds:
+     * head planner reads encoders and drives servos, no flash write. */
+    if (xTaskCreatePinnedToCoreWithCaps(head_task, "app_head", 4096, NULL, 5, &s_task,
+                                        tskNO_AFFINITY,
+                                        MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) != pdPASS) {
+        if (xTaskCreatePinnedToCoreWithCaps(head_task, "app_head", 4096, NULL, 5, &s_task,
+                                            tskNO_AFFINITY,
+                                            MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT) != pdPASS) {
+            return ESP_FAIL;
+        }
     }
     ESP_LOGI(TAG, "head task started (50 Hz planner, ±45°/0..30°, auto-release=%ums, sync-before-command)",
              (unsigned)s_auto_release_ms);

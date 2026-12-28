@@ -10,6 +10,7 @@
 #include <esp_log.h>
 #include <esp_timer.h>
 #include <freertos/FreeRTOS.h>
+#include <freertos/idf_additions.h>
 #include <freertos/semphr.h>
 #include <freertos/task.h>
 #include <esp_heap_caps.h>
@@ -274,21 +275,28 @@ esp_err_t app_avatar_init(void)
      * ~33 % + audio_dbg ~4 % = ~38 %), while core 1 hosts the camera
      * pipeline (camera p5 + dvp_task p23). Unpinned, it migrates onto core
      * 1 and the combined ~97 % load starves IDLE1 at boot. */
-    if (xTaskCreatePinnedToCore(avatar_task, "app_avatar", 6144, NULL, 4,
-                               &s_task, 0) != pdPASS) {
-        /* No render task: the canvas + shadow are unusable. Free them so a
-         * retry can reallocate, and drop the lock so init is idempotent. */
-        heap_caps_free(s_frame);
-        s_frame = NULL;
-        if (s_prev_frame != NULL) {
-            heap_caps_free(s_prev_frame);
-            s_prev_frame = NULL;
+     /* Stack to PSRAM (fallback INTERNAL) so BLE's 56 KiB boot reserve holds:
+      * the render task owns no flash write. */
+    if (xTaskCreatePinnedToCoreWithCaps(avatar_task, "app_avatar", 6144, NULL, 4,
+                                        &s_task, 0,
+                                        MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) != pdPASS) {
+        if (xTaskCreatePinnedToCoreWithCaps(avatar_task, "app_avatar", 6144, NULL, 4,
+                                            &s_task, 0,
+                                            MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT) != pdPASS) {
+            /* No render task: the canvas + shadow are unusable. Free them so a
+             * retry can reallocate, and drop the lock so init is idempotent. */
+            heap_caps_free(s_frame);
+            s_frame = NULL;
+            if (s_prev_frame != NULL) {
+                heap_caps_free(s_prev_frame);
+                s_prev_frame = NULL;
+            }
+            s_dirty.prev = NULL;
+            xSemaphoreGive(s_lock);
+            vSemaphoreDelete(s_lock);
+            s_lock = NULL;
+            return ESP_FAIL;
         }
-        s_dirty.prev = NULL;
-        xSemaphoreGive(s_lock);
-        vSemaphoreDelete(s_lock);
-        s_lock = NULL;
-        return ESP_FAIL;
     }
     ESP_LOGI(TAG, "avatar task started (palette=%s mood=%s geometry=%s)",
              s.palette, s.mood, s.geometry);

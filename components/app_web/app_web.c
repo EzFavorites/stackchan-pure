@@ -18,6 +18,7 @@
 #include <esp_system.h>
 #include <esp_timer.h>
 #include <freertos/FreeRTOS.h>
+#include <freertos/idf_additions.h>
 #include <freertos/task.h>
 #include <math.h>
 #include <stdio.h>
@@ -209,8 +210,16 @@ void app_web_start_guard(void)
         ESP_LOGW(TAG, "web-guard: main HTTP server not ready, guard not started");
         return;
     }
-    if (xTaskCreate(web_guard_task, "web_guard", 4096, NULL, 4, NULL) != pdPASS) {
-        ESP_LOGE(TAG, "web-guard: task create failed");
+    /* Stack to PSRAM (fallback INTERNAL) so BLE's 56 KiB boot reserve holds:
+     * web_guard only probes GET /health over HTTP, no flash write. */
+    if (xTaskCreatePinnedToCoreWithCaps(web_guard_task, "web_guard", 4096, NULL, 4, NULL,
+                                        tskNO_AFFINITY,
+                                        MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) != pdPASS) {
+        if (xTaskCreatePinnedToCoreWithCaps(web_guard_task, "web_guard", 4096, NULL, 4, NULL,
+                                            tskNO_AFFINITY,
+                                            MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT) != pdPASS) {
+            ESP_LOGE(TAG, "web-guard: task create failed");
+        }
     }
 }
 

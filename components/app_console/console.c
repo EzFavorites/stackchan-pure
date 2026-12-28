@@ -6,7 +6,9 @@
 #include <esp_err.h>
 #include <esp_log.h>
 #include <esp_system.h>
+#include <esp_heap_caps.h>
 #include <freertos/FreeRTOS.h>
+#include <freertos/idf_additions.h>
 #include <freertos/task.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -213,6 +215,16 @@ static void console_task(void *arg)
 
 esp_err_t app_console_init(void)
 {
-    BaseType_t rc = xTaskCreate(console_task, "console", 4096, NULL, 3, NULL);
-    return rc == pdPASS ? ESP_OK : ESP_FAIL;
+    /* Stack to PSRAM (fallback INTERNAL) so BLE's 56 KiB boot reserve holds:
+     * console commands write to SD (not flash) — see docs/MEMORY.md §5. */
+    if (xTaskCreatePinnedToCoreWithCaps(console_task, "console", 4096, NULL, 3, NULL,
+                                        tskNO_AFFINITY,
+                                        MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) != pdPASS) {
+        if (xTaskCreatePinnedToCoreWithCaps(console_task, "console", 4096, NULL, 3, NULL,
+                                            tskNO_AFFINITY,
+                                            MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT) != pdPASS) {
+            return ESP_FAIL;
+        }
+    }
+    return ESP_OK;
 }

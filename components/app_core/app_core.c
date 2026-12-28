@@ -20,6 +20,7 @@
 #include <esp_system.h>
 #include <esp_timer.h>
 #include <freertos/FreeRTOS.h>
+#include <freertos/idf_additions.h>
 #include <freertos/task.h>
 #include <math.h>
 #include <stdlib.h>
@@ -145,8 +146,16 @@ esp_err_t app_core_init(void)
     app_sensors_set_body_touch_cb(on_body_touch);
     app_sidecar_set_reply_cb(app_core_set_last_reply);
     memset(s_reminders, 0, sizeof(s_reminders));
-    if (xTaskCreate(reminder_task, "reminders", 4096, NULL, 3, NULL) != pdPASS) {
-        ESP_LOGW(TAG, "reminder task failed to start");
+    /* Stack to PSRAM (fallback INTERNAL) so BLE's 56 KiB boot reserve holds:
+     * reminder playback goes through audio/avatar, no flash write. */
+    if (xTaskCreatePinnedToCoreWithCaps(reminder_task, "reminders", 4096, NULL, 3, NULL,
+                                        tskNO_AFFINITY,
+                                        MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) != pdPASS) {
+        if (xTaskCreatePinnedToCoreWithCaps(reminder_task, "reminders", 4096, NULL, 3, NULL,
+                                            tskNO_AFFINITY,
+                                            MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT) != pdPASS) {
+            ESP_LOGW(TAG, "reminder task failed to start");
+        }
     }
     return ESP_OK;
 }

@@ -16,6 +16,7 @@
 #include <esp_random.h>
 #include <esp_timer.h>
 #include <freertos/FreeRTOS.h>
+#include <freertos/idf_additions.h>
 #include <freertos/task.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -529,9 +530,17 @@ esp_err_t app_sidecar_init(void)
 {
     if (s_task != NULL) return ESP_OK;
     load_or_mint_session_uuid();
-    if (xTaskCreate(sidecar_task, "sidecar", 8192, NULL, 3, &s_task) != pdPASS) {
-        s_task = NULL;
-        return ESP_FAIL;
+    /* Stack to PSRAM (fallback INTERNAL) so BLE's 56 KiB boot reserve holds:
+     * sidecar only does HTTP (no flash write). */
+    if (xTaskCreatePinnedToCoreWithCaps(sidecar_task, "sidecar", 8192, NULL, 3, &s_task,
+                                        tskNO_AFFINITY,
+                                        MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) != pdPASS) {
+        if (xTaskCreatePinnedToCoreWithCaps(sidecar_task, "sidecar", 8192, NULL, 3, &s_task,
+                                            tskNO_AFFINITY,
+                                            MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT) != pdPASS) {
+            s_task = NULL;
+            return ESP_FAIL;
+        }
     }
     return ESP_OK;
 }

@@ -203,6 +203,15 @@ BaseType_t xTaskCreate(TaskFunction_t fn, const char *name, uint32_t depth,
     if (handle) *handle = (TaskHandle_t)1;
     return pdPASS;
 }
+BaseType_t xTaskCreatePinnedToCoreWithCaps(TaskFunction_t fn, const char *name,
+                                           uint32_t depth, void *param,
+                                           UBaseType_t prio, TaskHandle_t *handle,
+                                           int core, uint32_t caps)
+{
+    (void)fn; (void)name; (void)depth; (void)param; (void)prio; (void)core; (void)caps;
+    if (handle) *handle = (TaskHandle_t)1;
+    return pdPASS;
+}
 void vTaskDelay(uint32_t ticks) { (void)ticks; }
 SemaphoreHandle_t xSemaphoreCreateMutex(void) { return NULL; }
 BaseType_t xSemaphoreTake(SemaphoreHandle_t m, uint32_t t) { (void)m; (void)t; return pdPASS; }
