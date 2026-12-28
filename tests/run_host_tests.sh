@@ -202,5 +202,7 @@ echo "== device ops (device.sh / serial_guard) =="
 "$TESTS_DIR/test_device_ops.sh"
 echo "== auth policy static guards =="
 "$TESTS_DIR/test_auth_policy.sh"
+echo "== ota image tooling (tools/ota_image.py vs sc_ed25519_verify) =="
+"$TESTS_DIR/test_ota_image.sh"
 
 echo "all host tests passed"
