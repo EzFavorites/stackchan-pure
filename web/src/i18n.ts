@@ -81,11 +81,6 @@ const EN: Record<string, string> = {
   "wifi.down": "down",
   "audio.muted": "MUTED",
 
-  // Connection status
-  "conn.live": "live",
-  "conn.disconnected": "disconnected",
-  "conn.connecting": "connecting…",
-
   // State page
   "state.title": "State",
   "state.emotion": "Emotion",
@@ -375,7 +370,6 @@ const EN: Record<string, string> = {
   "toast.reset": "reset",
   "toast.muted": "muted",
   "toast.unmuted": "unmuted",
-  "auth.prompt": "Auth token required. Enter Bearer token:",
   // Auth dialog (401 carrier — replaces the old window.prompt)
   "auth.dialog.title": "Bearer token required",
   "auth.dialog.hint":
@@ -439,10 +433,6 @@ const ZH: Record<string, string> = {
   "wifi.up": "已连接",
   "wifi.down": "未连接",
   "audio.muted": "已静音",
-
-  "conn.live": "在线",
-  "conn.disconnected": "已断开",
-  "conn.connecting": "连接中…",
 
   "state.title": "状态",
   "state.emotion": "情绪",
@@ -698,7 +688,6 @@ const ZH: Record<string, string> = {
   "toast.reset": "已重置",
   "toast.muted": "已静音",
   "toast.unmuted": "已取消静音",
-  "auth.prompt": "需要认证令牌。请输入 Bearer 令牌：",
   // 认证对话框（401 载体 —— 替换旧的 window.prompt）
   "auth.dialog.title": "需要 Bearer 令牌",
   "auth.dialog.hint":

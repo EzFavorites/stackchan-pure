@@ -5,6 +5,14 @@
  * every app_web route module and by app_mcp. Moved out of the old monolithic
  * app_web.c without changing behaviour. */
 
+/* Local copy of the effective bearer token. app_settings_t.token is 128
+ * bytes, so 192 can never truncate it; the compile-time assert makes a future
+ * settings-field growth fail loudly instead of silently truncating the token
+ * and 401-ing valid requests. */
+#define WEB_TOKEN_BUF_SIZE 192
+_Static_assert(sizeof(((app_settings_t *)0)->token) < WEB_TOKEN_BUF_SIZE,
+               "local token buffer must hold app_settings_t.token");
+
 static const char *const k_no_keys[1] = {0};
 
 /* --- small response helpers ------------------------------------------ */
@@ -104,12 +112,12 @@ bool web_current_token(char *out, size_t cap)
 
 bool app_web_bearer_ok(const char *authorization_header)
 {
-    char token[192];
+    char token[WEB_TOKEN_BUF_SIZE];
     if (!web_current_token(token, sizeof(token))) return false;
     return web_bearer_value_matches(authorization_header, token);
 }
 
-static const char *method_name(httpd_method_t m)
+const char *web_method_name(httpd_method_t m)
 {
     switch (m) {
     case HTTP_POST: return "POST";
@@ -140,22 +148,30 @@ static const char *web_auth_header_value(httpd_req_t *req, char *buf, size_t cap
  * logged that, so it stays off for them. */
 static bool web_authorize_common(httpd_req_t *req, bool do_record, bool log_unconfigured)
 {
-    const char *method = method_name(req->method);
+    const char *method = web_method_name(req->method);
     bool needs = web_route_needs_token(method, req->uri);
-    bool ok = true;
+
+    char token[WEB_TOKEN_BUF_SIZE];
+    char hdr[WEB_AUTH_HEADER_CAP];
+    const char *configured_token = NULL;
+    const char *header = NULL;
     if (needs) {
-        char token[192];
-        if (!web_current_token(token, sizeof(token))) {
-            if (log_unconfigured) {
-                ESP_LOGW(TAG, "POST /firmware/update — auth token not configured");
-            }
-            ok = false;
-        } else {
-            char hdr[256];
-            const char *header = web_auth_header_value(req, hdr, sizeof(hdr));
-            ok = web_bearer_value_matches(header, token);
+        if (web_current_token(token, sizeof(token))) {
+            configured_token = token;
+        } else if (log_unconfigured) {
+            ESP_LOGW(TAG, "POST /firmware/update — auth token not configured");
+        }
+        if (configured_token != NULL) {
+            header = web_auth_header_value(req, hdr, sizeof(hdr));
         }
     }
+
+    /* Single source of truth: the pure decision (WEB_ALWAYS_AUTH + one
+     * constant-time Bearer compare) decides allow for every route. Open
+     * routes never touch the settings lock or read the header here, exactly
+     * as before. */
+    bool ok = web_auth_allows(method, req->uri, configured_token, header);
+
     /* Record rule reproduces the historical 29 call sites: every non-GET
      * write and the always-auth GET /settings/backup record once; read-only
      * GET routes don't call authorize so never reach here. */

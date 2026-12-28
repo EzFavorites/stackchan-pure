@@ -32,6 +32,10 @@ bool web_current_token(char *out, size_t cap);
 bool web_authorize(httpd_req_t *req);
 bool web_authorize_quiet(httpd_req_t *req);
 
+/* Stable request-method name ("GET"/"POST"/"PUT"/"DELETE"/"PATCH"), used
+ * both for the auth decision and the event-ring record line. */
+const char *web_method_name(httpd_method_t m);
+
 bool web_jfail(perr_t *e, const char *d);
 bool web_only_keys(const cJSON *obj, const char *const *allowed, size_t n, perr_t *e);
 bool web_get_f32(const cJSON *o, const char *key, bool required, float def, float *out, perr_t *e);

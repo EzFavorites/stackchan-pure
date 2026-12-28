@@ -75,7 +75,7 @@ esp_err_t app_settings_init(void);
 /// Bounded-latency token lookup for auth paths (HTTP + rescue): returns the
 /// effective Bearer token (compiled CONFIG_APP_WEB_TOKEN wins; otherwise the
 /// persisted settings token) without ever waiting on a stuck SD writer for
-/// more than 20 ms. Returns false when no token is configured.
+/// more than 100 ms. Returns false when no token is configured.
 bool app_settings_current_token(char *out, size_t cap);
 
 esp_err_t app_settings_get(app_settings_t *out);
