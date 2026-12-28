@@ -131,8 +131,11 @@ off**: the head task then polls the encoders read-only (torque off, no
 control frames) so the pose stays readable for the owner's disabled
 semantics. It is `null` only while the bus is down (fail-safe: settings
 unreadable at boot) or before the first successful read. `head_pose` is
-the commanded pose. `battery.voltage_mv` is the sensor hub's live supply
-voltage in millivolts, `null` when no reading is available;
+the commanded pose. `battery.voltage_mv` is the sensor hub's live battery
+voltage in millivolts from the AXP2101 VBAT ADC (14-bit, 1 mV/LSB,
+REG 0x34/0x35) and is `null` only when the read fails, the PMIC is not
+initialised, or the reading falls outside a plausible 2500-4400 mV
+window (fail-safe: a dead bus or a missing cell never reports garbage).
 `battery.percent` is the quantised percentage, `null` when the ADC has
 not produced one yet. `camera_mode` mirrors the camera preview mode
 (`app_avatar_camera_mode`).

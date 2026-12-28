@@ -301,6 +301,8 @@ typedef struct {
     uint8_t touch_right;   // 0..3
     bool battery_valid;
     uint8_t battery_percent; // 0..100
+    bool battery_voltage_valid;
+    uint16_t battery_voltage_mv; // AXP2101 VBAT ADC, millivolts
 } bsp_sensors_data_t;
 
 esp_err_t bsp_sensors_init(void);
@@ -314,6 +316,7 @@ esp_err_t bsp_sensors_poll_touch(bsp_sensors_data_t *out);
 esp_err_t bsp_sensors_poll_battery(bsp_sensors_data_t *out);
 esp_err_t bsp_power_read_battery_percent(uint8_t *out_percent);
 esp_err_t bsp_power_read_usb_present(bool *out_present);
+esp_err_t bsp_power_read_battery_voltage_mv(uint16_t *out_mv);
 
 /* ------------------------------------------------------------------ */
 /* BM8563 real-time clock (I2C 0x51)                                   */

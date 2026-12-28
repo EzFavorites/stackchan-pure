@@ -73,6 +73,10 @@ static void snapshot_store(const bsp_sensors_data_t *d)
         s_snap.battery_percent = d->battery_percent;
         s_snap.battery_valid = true;
     }
+    if (d->battery_voltage_valid) {
+        s_snap.battery_voltage_mv = d->battery_voltage_mv;
+        s_snap.battery_voltage_valid = true;
+    }
 }
 
 static void sensor_task(void *arg)
@@ -249,6 +253,13 @@ int app_sensors_battery_percent(void)
     app_sensors_snapshot_t snap;
     if (app_sensors_get(&snap) != ESP_OK || !snap.battery_valid) return -1;
     return (int)snap.battery_percent;
+}
+
+int app_sensors_battery_voltage_mv(void)
+{
+    app_sensors_snapshot_t snap;
+    if (app_sensors_get(&snap) != ESP_OK || !snap.battery_voltage_valid) return -1;
+    return (int)snap.battery_voltage_mv;
 }
 
 int app_sensors_get_history(app_sensors_snapshot_t *out, uint32_t *age_secs, int max)

@@ -349,5 +349,10 @@ esp_err_t bsp_sensors_poll_battery(bsp_sensors_data_t *out)
     if (err != ESP_OK) return err;
     out->battery_percent = pct;
     out->battery_valid = true;
+    uint16_t mv = 0;
+    if (bsp_power_read_battery_voltage_mv(&mv) == ESP_OK) {
+        out->battery_voltage_mv = mv;
+        out->battery_voltage_valid = true;
+    }
     return ESP_OK;
 }

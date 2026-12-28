@@ -595,10 +595,11 @@ char *app_core_state_json(void)
     int pct = app_sensors_battery_percent();
     if (pct >= 0) cJSON_AddNumberToObject(battery, "percent", pct);
     else cJSON_AddNullToObject(battery, "percent");
-    /* No supply-voltage field exists in the sensor snapshot today; the
-     * ADC reports a quantised percentage only. Keep voltage_mv null and
-     * document that rather than inventing a source. */
-    cJSON_AddNullToObject(battery, "voltage_mv");
+    /* AXP2101 VBAT ADC (1 mV/LSB, REG 0x34/0x35); -1 means no valid
+     * reading cached yet, so report null instead of inventing a source. */
+    int mv = app_sensors_battery_voltage_mv();
+    if (mv >= 0) cJSON_AddNumberToObject(battery, "voltage_mv", mv);
+    else cJSON_AddNullToObject(battery, "voltage_mv");
     cJSON_AddItemToObject(root, "battery", battery);
 
     cJSON *wifi = cJSON_CreateObject();

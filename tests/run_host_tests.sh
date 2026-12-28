@@ -36,6 +36,14 @@ echo "== display band copy (dirty-band stride) =="
     "$TESTS_DIR/test_display_band.c" \
     -o "$OUT_DIR/test_display_band"
 "$OUT_DIR/test_display_band"
+
+echo "== bsp_power vbat raw->mV (AXP2101 14-bit ADC) =="
+"$CC" -std=c11 -O2 -Wall -Wextra \
+    -I"$FIRMWARE_DIR/components/bsp_cores3/include" \
+    "$TESTS_DIR/test_bsp_power_vbat.c" \
+    "$FIRMWARE_DIR/components/bsp_cores3/bsp_power_vbat.c" \
+    -o "$OUT_DIR/test_bsp_power_vbat"
+"$OUT_DIR/test_bsp_power_vbat"
 echo "== wake_framer =="
 "$CC" -std=c11 -O2 -Wall -Wextra \
     -I"$FIRMWARE_DIR/components/app_wake_word" \
