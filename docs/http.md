@@ -296,7 +296,7 @@ sites (low-battery alert, etc.) use elevated priority via the
 firmware's `audio::try_dispatch_utterance` directly and can preempt
 or evict an in-flight operator request.
 
-`POST /speak` is gated by [auth](#auth) when a token is configured.
+`POST /speak` is token-free on the LAN even when a token is configured (see [Auth](#auth)).
 
 ### `POST /pair`
 
@@ -316,7 +316,7 @@ window is open, the avatar shows the `Decorator::Pairing` overlay
 accepts new peer registrations. The window times out automatically;
 `POST /reset` closes it early.
 
-`POST /pair` is gated by [auth](#auth) when a token is configured.
+`POST /pair` is token-free on the LAN even when a token is configured (see [Auth](#auth)).
 
 ### `POST /volume`
 
@@ -649,7 +649,9 @@ reboot, so it stays open; pair it with the gated `POST /restart`.
 The token is stored in `auth.token` of the persisted config and read
 on demand into a snapshot the HTTP handler consults on each request.
 Empty token (default) leaves the everyday routes open and keeps the
-four sensitive routes gated (`401`). Compare is constant-time across
+four sensitive routes gated (`401`). The always-auth policy table lives
+in `components/app_web/app_web_auth.c` (`WEB_ALWAYS_AUTH`); the route
+table in `app_web.c` carries no auth fields. Compare is constant-time across
 the byte length so a co-located attacker can't leak the token byte by
 byte through timing — though on a LAN, network jitter dominates any
 sub-microsecond difference.
