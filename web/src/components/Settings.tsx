@@ -126,6 +126,9 @@ export function Settings() {
     try {
       const res = await authedFetch("/settings/backup");
       if (!res.ok) {
+        // A cancelled 401 means the operator declined to enter the token;
+        // say so instead of the bare `401: unauthorized`.
+        if (res.status === 401) throw new Error(t("auth.toast.no_token"));
         const text = await res.text().catch(() => "");
         throw new Error(`${res.status}: ${text || res.statusText}`);
       }

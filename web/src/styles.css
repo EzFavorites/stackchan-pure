@@ -633,33 +633,7 @@ input[type="range"]::-moz-range-thumb {
   cursor: pointer;
 }
 
-/* ─── Status atoms ──────────────────────────────────────────────── */
-
-.status {
-  display: flex;
-  align-items: center;
-  gap: var(--space-3);
-  font: var(--text-xs) / 1 var(--font-mono);
-  letter-spacing: 0.5px;
-  color: var(--fg-muted);
-}
-
-.dot {
-  width: 8px;
-  height: 8px;
-  border-radius: 50%;
-  background: var(--fg-faint);
-}
-
-.dot.ok {
-  background: var(--ok);
-  box-shadow: 0 0 6px rgba(95, 200, 143, 0.55);
-}
-
-.dot.bad {
-  background: var(--bad);
-  box-shadow: 0 0 6px rgba(226, 98, 90, 0.5);
-}
+/* ─── Misc atoms ────────────────────────────────────────────────── */
 
 small {
   color: var(--fg-muted);
@@ -1008,6 +982,63 @@ small {
   color: var(--bad);
 }
 
+/* ─── Auth dialog (replaces window.prompt) ─────────────────────── */
+
+.auth-overlay {
+  position: fixed;
+  inset: 0;
+  background: rgba(13, 16, 20, 0.78);
+  backdrop-filter: blur(4px);
+  -webkit-backdrop-filter: blur(4px);
+  display: grid;
+  place-items: center;
+  z-index: var(--z-overlay);
+}
+
+.auth-dialog {
+  background: var(--surface);
+  border: 1px solid var(--accent-line);
+  border-radius: var(--radius-lg);
+  padding: var(--space-10) var(--space-12);
+  width: min(440px, calc(100vw - var(--space-8)));
+  box-shadow: var(--shadow-deep);
+  display: grid;
+  gap: var(--space-5);
+}
+
+.auth-dialog h3 {
+  margin: 0;
+  font: 600 var(--text-sm) / 1 var(--font-mono);
+  letter-spacing: var(--tracking-wider);
+  color: var(--accent);
+  text-transform: uppercase;
+}
+
+.auth-hint {
+  margin: 0;
+  font: var(--text-sm) / var(--leading-snug) var(--font-sans);
+  color: var(--fg-soft);
+}
+
+.auth-dialog form {
+  display: grid;
+  gap: var(--space-4);
+}
+
+.auth-path {
+  font: var(--text-xs) / var(--leading-tight) var(--font-mono);
+  color: var(--fg-faint);
+  word-break: break-all;
+}
+
+.auth-actions {
+  margin-top: var(--space-2);
+}
+.auth-keys {
+  font: var(--text-2xs) / var(--leading-tight) var(--font-mono);
+  color: var(--fg-faint);
+  letter-spacing: var(--tracking-tight);
+}
 /* ─── Hotkey overlay ───────────────────────────────────────────── */
 
 .kbd-overlay {

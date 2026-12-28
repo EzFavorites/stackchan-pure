@@ -1,5 +1,6 @@
 import { Show } from "solid-js";
 import { snapshot } from "../store";
+import { ConnStatus } from "./ConnStatus";
 import { FaceGlyph } from "./FaceGlyph";
 import { t, wireLabelUpper } from "../i18n";
 
@@ -104,6 +105,7 @@ export function StatusBar() {
             );
           }}
         </Show>
+        <ConnStatus />
       </div>
     </header>
   );

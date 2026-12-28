@@ -10,6 +10,8 @@ async function postRaw(path: string, body?: string): Promise<void> {
   }
   const res = await authedFetch(path, init);
   if (!res.ok) {
+    // A cancelled 401 means the operator declined to enter the token.
+    if (res.status === 401) throw new Error(t("auth.toast.no_token"));
     const text = await res.text().catch(() => "");
     throw new Error(`${res.status}: ${text || res.statusText}`);
   }

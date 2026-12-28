@@ -1,5 +1,5 @@
 import { createSignal } from "solid-js";
-import type { AvatarSnapshot } from "./types";
+import type { AvatarSnapshot, Settings } from "./types";
 
 export type ConnState = "connecting" | "ok" | "bad";
 
@@ -27,6 +27,80 @@ export function showToast(msg: string, bad = false): void {
   setTimeout(() => {
     setToastList((curr) => curr.filter((t) => t.id !== id));
   }, TOAST_TTL_MS);
+}
+
+// ─── Auth token dialog ─────────────────────────────────────────────
+// One in-flight 401 at a time. `tokenRequired()` is the path that got
+// the 401 (null = dialog closed). The resolver bridges the imperative
+// `authedFetch` retry to the reactive dialog.
+
+export const [tokenRequired, setTokenRequired] = createSignal<string | null>(null);
+
+let resolveToken: ((value: string | null) => void) | null = null;
+let pendingToken: Promise<string | null> | null = null;
+
+/** Called by `authedFetch` when a protected route returns 401. */
+export function requestToken(path: string): Promise<string | null> {
+  setTokenRequired(path);
+  // Concurrent 401s share the one dialog; the second caller awaits the
+  // same promise instead of replacing (and losing) its resolver.
+  if (pendingToken != null) return pendingToken;
+  const promise = new Promise<string | null>((resolve) => {
+    resolveToken = resolve;
+  });
+  pendingToken = promise;
+  return promise;
+}
+
+/**
+ * Accept the typed token and resume the fetch. An empty value is treated
+ * as a dismissal rather than a "save the empty token": retrying a
+ * destructive route without a bearer would just 401 again.
+ */
+export function submitToken(value: string): void {
+  const token = value.trim();
+  pendingToken = null;
+  setTokenRequired(null);
+  resolveToken?.(token || null);
+  resolveToken = null;
+}
+
+/** Dismiss the dialog; the 401 is returned to the caller unchanged. */
+export function cancelToken(): void {
+  pendingToken = null;
+  setTokenRequired(null);
+  resolveToken?.(null);
+  resolveToken = null;
+}
+// null = not known yet (device unreachable); the status row stays hidden.
+export const [authConfigured, setAuthConfigured] = createSignal<boolean | null>(null);
+// Whether this browser holds a bearer token. `setAuthToken` in auth.ts
+// keeps this in step; ConnStatus combines both into the auth status row.
+// Initialised once from the store's own localStorage read in main.tsx.
+export const [hasLocalToken, setHasLocalToken] = createSignal(false);
+
+let authStatusInFlight = false;
+
+/**
+ * Read `auth.token` from GET /settings (`***` = configured). This is a
+ * cheap token-free read, so it is safe to repeat after a Settings save or
+ * a dialog submit — those are exactly the moments the device's policy can
+ * have changed. The in-flight guard keeps concurrent callers to one
+ * request; unreachable device leaves the state null and the row hidden.
+ */
+export function refreshAuthStatus(): void {
+  if (authStatusInFlight) return;
+  authStatusInFlight = true;
+  fetch("/settings")
+    .then((res) => (res.ok ? (res.json() as Promise<Settings>) : null))
+    .then((c) => {
+      // Older firmwares omit the block entirely; `?.` keeps that safe.
+      if (c) setAuthConfigured(c.auth?.token != null && c.auth.token !== "");
+    })
+    .catch(() => undefined)
+    .finally(() => {
+      authStatusInFlight = false;
+    });
 }
 
 // Rolling window of SSE samples. ~2 min at the firmware's ~1 Hz cadence;

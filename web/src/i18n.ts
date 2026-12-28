@@ -376,6 +376,19 @@ const EN: Record<string, string> = {
   "toast.muted": "muted",
   "toast.unmuted": "unmuted",
   "auth.prompt": "Auth token required. Enter Bearer token:",
+  // Auth dialog (401 carrier — replaces the old window.prompt)
+  "auth.dialog.title": "Bearer token required",
+  "auth.dialog.hint":
+    "This token is used only for restart, factory reset, firmware update and settings backup. Stored locally in this browser.",
+  "auth.dialog.input": "Bearer token",
+  "auth.dialog.save": "Save token",
+  "auth.dialog.cancel": "Cancel",
+  "auth.dialog.keys": "Enter to save · Esc to cancel",
+  "auth.label": "auth",
+  "auth.toast.no_token": "no token provided — route requires a configured token",
+  "auth.status.off": "off",
+  "auth.status.ready": "ready",
+  "auth.status.needed": "token needed",
 };
 
 const ZH: Record<string, string> = {
@@ -686,6 +699,19 @@ const ZH: Record<string, string> = {
   "toast.muted": "已静音",
   "toast.unmuted": "已取消静音",
   "auth.prompt": "需要认证令牌。请输入 Bearer 令牌：",
+  // 认证对话框（401 载体 —— 替换旧的 window.prompt）
+  "auth.dialog.title": "需要 Bearer 令牌",
+  "auth.dialog.hint":
+    "此令牌仅用于重启、恢复出厂、固件更新与配置备份，仅保存在本机浏览器中。",
+  "auth.dialog.input": "Bearer 令牌",
+  "auth.dialog.save": "保存令牌",
+  "auth.dialog.cancel": "取消",
+  "auth.dialog.keys": "Enter 保存 · Esc 取消",
+  "auth.label": "认证",
+  "auth.toast.no_token": "未提供令牌 — 该路由需要已配置的令牌",
+  "auth.status.off": "已关闭",
+  "auth.status.ready": "就绪",
+  "auth.status.needed": "需要令牌",
 };
 
 const TABLES: Record<Locale, Record<string, string>> = { en: EN, zh: ZH };

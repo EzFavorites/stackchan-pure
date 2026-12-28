@@ -28,6 +28,7 @@ import { Speak } from "./components/Speak";
 import { TaskHealth } from "./components/TaskHealth";
 import { Telemetry } from "./components/Telemetry";
 import { Toast } from "./components/Toast";
+import { AuthDialog } from "./components/AuthDialog";
 import { t } from "./i18n";
 
 const EMOTION_KEYS: Record<string, string> = {
@@ -235,6 +236,7 @@ export function App() {
       <Show when={overlay()}>
         <KbdOverlay onClose={() => setOverlay(false)} />
       </Show>
+      <AuthDialog />
     </>
   );
 }
