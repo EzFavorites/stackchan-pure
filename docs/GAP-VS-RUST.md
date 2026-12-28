@@ -39,7 +39,7 @@ Rust 的完整功能面还缺 3 大类：
 | `GET /state` | 完整 `AvatarSnapshot`（含 decorator/mood/geometry/last_reply） | ❌（SSE 内硬编码 neutral） | 新增，与 SSE 共用 |
 | `GET /state/stream` | SSE 状态推流 | 🟡 单帧+retry 重连 | 🆕 改为真实快照与变更推送（兼容单帧重连） |
 | `GET /state/ws` | RFC6455 WebSocket 文本帧 | ❌ | 新增（httpd_ws） |
-| `GET /sensors` | imu/ambient/audio_rms/body_touch | 🟡 `audio_rms` 待设备验证 | ✅ 接麦克风 RMS |
+| `GET /sensors` | imu/ambient/audio_rms/body_touch | ✅（设备验证：IMU≈1g、ambient、audio_rms、touch） | ✅ 接麦克风 RMS |
 | `GET /sensor-history` | 60×1 Hz 历史 | ❌ | 新增 |
 | `GET /tasks` | 2 s 窗口 6 通道 | ✅ | 补新通道 |
 | `GET /hardware/status` | `{servo_power:{enabled,attempts,settled}}` | ❌ | 新增（PY32 舵机电源） |
@@ -72,9 +72,9 @@ Rust 的完整功能面还缺 3 大类：
 | `GET /boot/mode` | `{mode, crash_streak, uptime_s}` | ❌ | 新增 |
 | `POST /boot/mode` | 请求下次 boot 模式 | ❌ | 新增 |
 | `POST /mcp` | JSON-RPC 2.0，37 个工具 | ❌ | 新增 |
-| `POST /camera/mode` | 预览开关 | ✅（`app_camera` 预览 blit；chirp 边沿） | 待设备验证 |
-| `POST /camera/capture` | 抓帧写 `/sd/CAPTURE.565` | ✅（202，下一帧落盘） | 待设备验证 |
-| `GET /camera/snapshot` | 返回 QVGA RGB565BE | ✅（读 `/sd/CAPTURE.565` + X-Frame-*） | 待设备验证 |
+| `POST /camera/mode` | 预览开关 | ✅（`app_camera` 预览 blit；chirp 边沿） | ✅ 设备验证（A/B 0 掉线、15 FPS） |
+| `POST /camera/capture` | 抓帧写 `/sd/CAPTURE.565` | ✅（202，下一帧落盘） | ✅ 设备验证（153600 B 57–140 ms） |
+| `GET /camera/snapshot` | 返回 QVGA RGB565BE | ✅（读 `/sd/CAPTURE.565` + X-Frame-*） | 待设备验证（GET 未单测） |
 | `POST /restart` | 重启（需 token） | ❌ | 新增 |
 | `POST /factory-reset` | `{"confirm":"erase"}` 清配置/NVS/日志 | ✅（SD 文件擦除 + 200 ms 重启） | 待设备验证 |
 | `POST /firmware/update` | 签名 OTA | ❌ | 新增 |
@@ -99,7 +99,7 @@ Rust 的完整功能面还缺 3 大类：
 | 手势预设 greet/nod/shake/laugh | `NamedMotion::script()` | ❌ | 🆕 |
 | Dance 关键帧播放 | `DancePlayer` | ❌ | 🆕 |
 | 舵机平滑/限位/偏置/松力矩 | `head.rs` + `HeadFrom*` | 🟡 直接写目标角 | 🆕 |
-| 摄像头预览 vs 表情切换 | `camera_mode` | ✅（预览期间 avatar 暂停 blit） | 待设备验证 |
+| 摄像头预览 vs 表情切换 | `camera_mode` | ✅（预览期间 avatar 暂停 blit） | ✅ 设备验证 |
 | 触摸/体感/光照/电量反应 | `EmotionFrom*` / `DecoratorFrom*` | ❌ | 🆕 |
 | 按钮短按/长按 | `button.rs` | ❌ | 新增 |
 | IR 遥控 | `ir.rs` + `EmotionFromRemote` | ❌ | 新增 |
@@ -111,15 +111,15 @@ Rust 的完整功能面还缺 3 大类：
 | 能力 | Rust | C 现状 | 计划 |
 |---|---|---|---|
 | P0 输出链路（24 kHz 32-bit TX + AW88298） | ✅ | ✅ 已验收 | 保持冻结 |
-| 麦克风采集（ES7210 TDM RX，16 kHz） | `audio.rs RX task` | ✅ xiaozhi 路径（esp_codec_dev + esp_ae_rate_cvt） | 待设备验证 |
-| `audio_rms` 实时 RMS | ✅ | ✅（RX 任务，线性 0..1） | 待设备验证 |
-| chirp 音效（wake/pickup/startle/low_battery/camera） | 运行期合成 | ✅（`app_audio` chirp 合成） | 待设备验证 |
-| listen 窗口 + listen/thinking 状态 | ✅ | ✅（`POST /listen` → capture + sidecar） | 待设备验证 |
-| sidecar HTTP agent（上传 PCM→回 text/emotion/audio_url→播报） | `agent_sidecar.rs` | ✅（`app_sidecar`） | 待设备验证 |
-| 唤醒词 WakeNet（wn9_hiesp / wn9_xiaotexiaote） | `wake_word.rs` + esp-sr | ✅ `app_wake_word`（xiaozhi 移植，非 Rust） | 待设备验证 |
-| 音频调试 UDP tee | `audio_debug.rs` | ✅（`app_audio_debug`，320 样本/20 ms 原始帧） | 待设备验证 |
-| 优先级抢占/淡出 | `Priority` + fade | ✅ `audio_queue`（Priority 0..3 + 抢占/8 ms 淡出 + 满队列 Critical 驱逐） | 待设备验证 |
-| 定时提醒（phrase/motion） | `reminders.rs` | ✅（`app_core` reminders） | 待设备验证 |
+| 麦克风采集（ES7210 TDM RX，16 kHz） | `audio.rs RX task` | ✅ xiaozhi 路径（esp_codec_dev + esp_ae_rate_cvt） | ✅ 设备验证（7/7） |
+| `audio_rms` 实时 RMS | ✅ | ✅（RX 任务，线性 0..1） | ✅ 设备验证（7/7） |
+| chirp 音效（wake/pickup/startle/low_battery/camera） | 运行期合成 | ✅（`app_audio` chirp 合成） | ✅ 设备验证（7/7） |
+| listen 窗口 + listen/thinking 状态 | ✅ | ✅（`POST /listen` → capture + sidecar） | ✅ 设备验证（7/7） |
+| sidecar HTTP agent（上传 PCM→回 text/emotion/audio_url→播报） | `agent_sidecar.rs` | ✅（`app_sidecar`） | ✅ 设备验证（7/7，16→24 k） |
+| 唤醒词 WakeNet（wn9_hiesp / wn9_xiaotexiaote） | `wake_word.rs` + esp-sr | ✅ `app_wake_word`（xiaozhi 移植，非 Rust） | ✅ 设备验证（7/7，唤醒） |
+| 音频调试 UDP tee | `audio_debug.rs` | ✅（`app_audio_debug`，320 样本/20 ms 原始帧） | ✅ 设备验证（7/7，UDP 采集） |
+| 优先级抢占/淡出 | `Priority` + fade | ✅ `audio_queue`（Priority 0..3 + 抢占/8 ms 淡出 + 满队列 Critical 驱逐） | ✅ 设备验证（7/7，barge-in 设计确认） |
+| 定时提醒（phrase/motion） | `reminders.rs` | ✅（`app_core` reminders） | 待设备验证（SNTP/RTC/chime/reminders） |
 
 ## 4. 系统 / 可靠性差距
 
@@ -215,7 +215,8 @@ Rust 的完整功能面还缺 3 大类：
   `tests/test_led_settings.c` 覆盖 peak 缩放、呼吸谷值比例、0% 全灭、565 打包、RON 默认值/往返/clamp。
 - OTA（`app_ota`）：SCFW 解析 + TweetNaCl Ed25519 验签（流式 SHA-512，不复制 payload）+
   `esp_ota_*` 写非活动槽 + RTC trial 标记 / 60 s 确认 / 崩溃回滚；
-  `POST /firmware/update` 顺序对齐 Rust（409 → 503 disabled → 401 always-auth → 413 → 400 → 200/403/500）；
+  `POST /firmware/update` 实际顺序为 401 always-auth → 409 in-flight → 503 OTA disabled → 413 cap →
+  400 truncated → 200/403/500（C 端 401 优先；与 Rust 参考的 409→503→401 顺序属有意差异，见 §6.4）；
   `/health` 的 `ota_slot`/`ota_image` 取真实值。`CONFIG_APP_OTA_PUBLIC_KEY` 为空时保持 503。
 - 分级恢复策略（吸收“死机不恢复”教训）：新增独立 RTC 硬件看门狗 RWDT（`wdt_hal`，10 s stage0
   `RESET_SYSTEM`，保留 RTC 崩溃状态；由 supervisor 仅在健康窗口干净时喂狗）；panic handler 移入
@@ -255,7 +256,7 @@ Rust 的完整功能面还缺 3 大类：
 - 架构整理：`main/` 只保留 `app_main.c`（C）；新增 `app_wifi`（C++ 桥仅限此处）、
   `app_console`、`app_rescue`；拆 `app_settings`/`ed25519`/`app_avatar` 使手写源码 ≤800 行。
 
-### 6.2c P3c 第一批：麦克风 RMS + lip-sync（2026-12-24，待设备验证）
+### 6.2c P3c 第一批：麦克风 RMS + lip-sync（2026-12-24 立项；2026-12-29 设备验收 ✅）
 
 - `app_audio` 新增 `audio_rx_task`：`bsp_audio_mic_open()` 打开 ES7210 TDM RX，
   16 kHz 下每 ~33 ms（528 样本）计算线性 RMS（full-scale=1.0），推入
@@ -268,7 +269,7 @@ Rust 的完整功能面还缺 3 大类：
   `app_avatar_set_perception()` 预留接口；TX 包络优先、空闲用麦克风 RMS 驱动
   `app_face_frame_t.mouth_open`。
 
-### 6.2d P3c 第二批：listen 录音 + sidecar agent（2026-12-24，待设备验证）
+### 6.2d P3c 第二批：listen 录音 + sidecar agent（2026-12-24 立项；2026-12-29 设备验收 ✅）
 
 - `app_audio`：新增 listen 捕获窗口（20 ms 帧 / 320 样本，上限 30 s，PSRAM 缓冲；
   `app_audio_capture_start/poll`）与任意 PCM 播放入队（`app_audio_play_pcm_owned`，
@@ -286,7 +287,7 @@ Rust 的完整功能面还缺 3 大类：
     事件记录 + `last_reply.ok=false` + Sad 2.5 s，并清 Thinking；
   - URL 仅接受 `http://ipv4:port[/path]`，与 Rust 解析一致；空 URL 时任务空闲。
 
-### 6.2e P3c 第三批：音频 UDP 调试 tee（2026-12-24，待设备验证）
+### 6.2e P3c 第三批：音频 UDP 调试 tee（2026-12-24 立项；2026-12-29 设备验收 ✅）
 
 - 新增 `app_audio_debug` 组件：`behavior.audio_debug_udp_target` 非空且为
   `ipv4:port` 时订阅 `app_audio` 原始 16 kHz 麦克风帧流，每 20 ms 一帧
@@ -295,7 +296,7 @@ Rust 的完整功能面还缺 3 大类：
 - `app_audio` 新增无阻塞帧监听接口 `app_audio_add_frame_listener()`（最多 4 个，
   RX 任务分发，供 debug tee / wake-word 共用）及 `app_audio_tx_gate_active()`。
 
-### 6.2f P3c 第四批：麦克风采集 xiaozhi 路径 + 唤醒词 WakeNet（2026-12-24，待设备验证）
+### 6.2f P3c 第四批：麦克风采集 xiaozhi 路径 + 唤醒词 WakeNet（2026-12-24 立项；2026-12-29 设备验收 ✅）
 
 - `bsp_audio` 麦克风采集改为 xiaozhi 官方路径（**不参考 Rust**，Rust 唤醒链路未跑通）：
   `esp_codec_dev_open({16 bit, 4ch, mask ch0, 24 kHz})` +
@@ -316,7 +317,7 @@ Rust 的完整功能面还缺 3 大类：
   `tests/test_wake_framer.c`（`cc` 直接编译，无设备）：320→512 分块边界、
   reset 丢部分块、16 字节对齐、ring 回绕顺序 + 最旧丢弃、drain 上限。通过。
 
-### 6.2g P3c 第五批：音频优先级 / 抢占淡出队列（2026-12-24，待设备验证）
+### 6.2g P3c 第五批：音频优先级 / 抢占淡出队列（2026-12-24 立项；2026-12-29 设备验收 ✅）
 
 - 从 Rust `crates/stackchan-firmware/src/audio.rs` 迁移 `Priority` 与抢占语义：
   纯算法抽到 `app_audio/audio_queue.{c,h}`（无 ESP-IDF 依赖）：
@@ -369,7 +370,7 @@ Rust 的完整功能面还缺 3 大类：
   SD 不可用 503、逐文件 unlink 同 Rust 6 个文件 + `RUNTIME.RON/RUNTIME.NEW`、202 后 200 ms
   重启），仅状态表过期，本轮更新为已实现/待设备验证。
 
-### 6.2i P3d 第一批：GC0308 摄像头选型 + 采集 + `/camera/*` 真实帧（2026-12-24，待设备验证）
+### 6.2i P3d 第一批：GC0308 摄像头选型 + 采集 + `/camera/*` 真实帧（2026-12-24 立项；2026-12-29 设备验收 ✅，`GET /camera/snapshot` 另待测）
 
 - **选型（上游）**：查 xiaozhi-esp32 (`main/boards/m5stack/core-s3/m5stack_core_s3.cc` +
   `main/boards/common/esp_video.cc`) 与 m5stack/StackChan (`firmware/main/hal/board/stackchan.cc`
@@ -836,7 +837,7 @@ provisioning commit（2026-12-24，主机端构建验证完成，待设备验证
   静音；相机 AEC 后预览亮度正常、无 `RX`/DQBUF 卡死。
 
 
-### 6.2aa 舵机禁用语义：只关控制与力矩、位置可读（2026-12-28，主机测试验证完成，待设备）
+### 6.2aa 舵机禁用语义：只关控制与力矩、位置可读（2026-12-28 主机测试验证完成；2026-12-29 设备验收 ✅）
 
 - **owner 语义调整**：`servo_enabled=false` 不再是「假断电」——只关
   「控制指令」与「力矩（torque）」，位置保持可读。disabled 状态下
@@ -868,22 +869,49 @@ provisioning commit（2026-12-24，主机端构建验证完成，待设备验证
   GC0308 采集 + `/camera/*` 6.2i；mDNS follower `app_mdns`。）
 
 > P3c 语音已全部代码就绪（麦克风 xiaozhi 路径 + 唤醒词 WakeNet + listen 捕获 + sidecar agent +
-### 6.3b 待设备验证队列（无验收环境，累计后统一验证）
+### 6.3b 设备验证队列（2026-12-29 更新；无验收环境时累计后统一验证）
 
-- 6.2 全部代码（chirp/chime/LED 环/OTA/trial/看门狗/恢复策略/舵机安全闭环）。
+> 2026-12-29 设备验收轮（b4f3df4 / bf83dff / 448b099 / f8bfee2 / 50102d7）已把大部分
+> P3c 语音 + 相机 + auth + LED/LCD + 舵机 + 传感器 + OTA 端到端验证为 ✅。仍在队列的
+> 条目列在下方「待验证」，已通过的不再重复排队。
+
+**✅ 已设备验证（2026-12-29）**
+- 相机 DVP / 截断 / tracker gate / 15 FPS / WiFi TX 修复：相机 A/B 0 掉线、
+  `/health` 0/125 DOWN、f32 70 ms；capture 153600 B 57–140 ms；E:RX benign。
+- 音频 / 语音 / WakeNet / sidecar（7/7）：`/audio/metrics`、`/speak`、唤醒、
+  UDP 采集、sidecar 16→24 k、barge-in 设计确认。
+- LED / LCD / backlight / camera_follow 控制 + web（14/14）+ Orca 浏览器
+  （链路正常 / AuthDialog / 导航 / console 0）。
+- auth 重构：后端 401×4、401→503 顺序、events、rescue、未配置&已配置两态；
+  web UI；host tests 146 + guards。
+- OTA 端到端：401/400/403/413→200→slot 1 trial→72 s confirmed；dev key 启用。
+- 舵机 disabled 可读 + 授权测试：look_at / offsets / reset / motion / dance /
+  sleep-wake；anchor raw 修复无 dash；位姿记录 1.6° / 56.57°。
+- 传感器 / 遥测数值：`/sensors` IMU≈1g、ambient、audio_rms、touch；
+  `/task` stale=[]；`/health`；`/crash` 清。
+- flash 分区分块写验证：5 块 23 s、version 匹配、无 merged.bin；log live 不复位。
+- 设备 / 工具：stackchan-pure 产物名、auth token 重设、curl 口径等。
+
+**⏳ 待验证（仍未做 / 缺条件）**
+- BLE / BluFi / desktop（**当前构建因内存门槛被 skip**）。
+- ESP-NOW（需第二设备）。
+- `/factory-reset` 真擦除。
+- 按键 / 触摸 / IR。
+- SNTP / RTC / chime / reminders。
+- mDNS DNS-SD。
+- OTA 409 / trial 回滚。
+- 唤醒并发 / 多次稳定。
+- 真实 sidecar providers（STT / LLM / TTS key）。
+- `/camera/snapshot` GET。
+- tracker 真实场景精度。
+- 舵机 >30° 物理 anchor。
+- camera follow 动头。
+- `battery.voltage_mv`（null 语义 / AXP ADC）。
+- log boot 高 uptime。
+- web 自动化测试（手工 Orca 浏览器已验）。
+- 屏幕朝相机位姿已移走需手摆。
+
 - 6.2b 表情渲染重构与动画移植（PSRAM 整帧 + 8 行带 blit、各动画肉眼/日志）。
-- 6.2c 麦克风 RMS / TX gate / lip-sync（`/sensors.audio_rms`、说话时嘴型、无自激）。
-- 6.2d listen 捕获 + sidecar HTTP agent（`POST /listen` 端到端、`/sd/SESSION.UUID`、
-  emotion/toast/last_reply/audio_url、失败路径 Sad/warn）。
-- 6.2e `audio_debug_udp_target` UDP tee（640 字节/20 ms 原始帧、链路重连）。
-- 6.2f 麦克风 xiaozhi 路径（`/sensors.audio_rms` 非零、RMS 响应说话）、唤醒词 WakeNet
-  （`wake_word_enabled=true` 时 `wn9_hiesp` 触发 → `POST /listen` 4 s 捕获、srmodels 分区加载）。
-- 6.2g 优先级/抢占队列（同优先级 `/speak` 连发按队列依次播放；更高优先级抢占块边界 8 ms 淡出；
-  队满 Critical 驱逐）。
-- 6.2h ESP-NOW（`esp_now.enabled` 开启：静态 peer/广播 peer 注册、STKC 命令 RX、allowlist 配对窗口、
-  PoseMirror/Heartbeat TX），`POST /pair` 窗口开关；`/factory-reset` 真机擦除回归。
-- 6.2i 摄像头（GC0308 DVP 采集、`POST /camera/capture` → `/sd/CAPTURE.565`、`GET /camera/snapshot`
-  rgb565be 153600 B、`POST /camera/mode` 预览切换与 chirp、camera_mode 下 tap/MCP 抓帧）。
 - `docs/RELIABILITY.md §6` 的 6 项可靠性验收。
 - 每个阶段/功能单独提交，验证出问题时按提交回退。
 
