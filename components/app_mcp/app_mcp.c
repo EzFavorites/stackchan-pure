@@ -437,7 +437,7 @@ static char *mcp_call_tool(long long id, const char *tool, const cJSON *args)
 
 esp_err_t h_mcp(httpd_req_t *req)
 {
-    if (!web_authorize(req, false, true)) return web_send_401(req);
+    if (!web_authorize(req)) return web_send_401(req);
 
     char *body = NULL;
     esp_err_t rc = web_read_body_alloc(req, APP_DANCE_MAX_BYTES, &body);

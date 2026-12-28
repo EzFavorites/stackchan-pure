@@ -46,7 +46,7 @@ static esp_err_t behavior_persist_reply(httpd_req_t *req, esp_err_t err,
 /* --- POST /volume, /mute --------------------------------------------- */
 esp_err_t h_volume(httpd_req_t *req)
 {
-    if (!web_authorize(req, false, true)) return web_send_401(req);
+    if (!web_authorize(req)) return web_send_401(req);
     esp_err_t rc;
     cJSON *root = web_read_json_obj(req, 512, &rc);
     if (root == NULL) return web_send_read_err(req, rc, "invalid request body\n");
@@ -60,7 +60,7 @@ esp_err_t h_volume(httpd_req_t *req)
 
 esp_err_t h_mute(httpd_req_t *req)
 {
-    if (!web_authorize(req, false, true)) return web_send_401(req);
+    if (!web_authorize(req)) return web_send_401(req);
     esp_err_t rc;
     cJSON *root = web_read_json_obj(req, 512, &rc);
     if (root == NULL) return web_send_read_err(req, rc, "invalid request body\n");
@@ -75,7 +75,7 @@ esp_err_t h_mute(httpd_req_t *req)
 /* --- POST /speak ----------------------------------------------------- */
 esp_err_t h_speak(httpd_req_t *req)
 {
-    if (!web_authorize(req, false, true)) return web_send_401(req);
+    if (!web_authorize(req)) return web_send_401(req);
     esp_err_t rc;
     cJSON *root = web_read_json_obj(req, 1024, &rc);
     if (root == NULL) return web_send_read_err(req, rc, "invalid request body\n");
@@ -97,7 +97,7 @@ esp_err_t h_speak(httpd_req_t *req)
 /* --- POST /emotion --------------------------------------------------- */
 esp_err_t h_emotion(httpd_req_t *req)
 {
-    if (!web_authorize(req, false, true)) return web_send_401(req);
+    if (!web_authorize(req)) return web_send_401(req);
     esp_err_t rc;
     cJSON *root = web_read_json_obj(req, 512, &rc);
     if (root == NULL) return web_send_read_err(req, rc, "invalid request body\n");
@@ -116,7 +116,7 @@ esp_err_t h_emotion(httpd_req_t *req)
 /* --- POST /look-at, /look-at-point, /face-target --------------------- */
 esp_err_t h_look_at(httpd_req_t *req)
 {
-    if (!web_authorize(req, false, true)) return web_send_401(req);
+    if (!web_authorize(req)) return web_send_401(req);
     esp_err_t rc;
     cJSON *root = web_read_json_obj(req, 512, &rc);
     if (root == NULL) return web_send_read_err(req, rc, "invalid request body\n");
@@ -134,7 +134,7 @@ esp_err_t h_look_at(httpd_req_t *req)
 
 esp_err_t h_look_at_point(httpd_req_t *req)
 {
-    if (!web_authorize(req, false, true)) return web_send_401(req);
+    if (!web_authorize(req)) return web_send_401(req);
     esp_err_t rc;
     cJSON *root = web_read_json_obj(req, 512, &rc);
     if (root == NULL) return web_send_read_err(req, rc, "invalid request body\n");
@@ -152,7 +152,7 @@ esp_err_t h_look_at_point(httpd_req_t *req)
 
 esp_err_t h_face_target(httpd_req_t *req)
 {
-    if (!web_authorize(req, false, true)) return web_send_401(req);
+    if (!web_authorize(req)) return web_send_401(req);
     esp_err_t rc;
     cJSON *root = web_read_json_obj(req, 512, &rc);
     if (root == NULL) return web_send_read_err(req, rc, "invalid request body\n");
@@ -171,7 +171,7 @@ esp_err_t h_face_target(httpd_req_t *req)
 /* --- POST /mood, /palette, /face-geometry ---------------------------- */
 esp_err_t h_mood(httpd_req_t *req)
 {
-    if (!web_authorize(req, false, true)) return web_send_401(req);
+    if (!web_authorize(req)) return web_send_401(req);
     esp_err_t rc;
     cJSON *root = web_read_json_obj(req, 512, &rc);
     if (root == NULL) return web_send_read_err(req, rc, "invalid request body\n");
@@ -189,7 +189,7 @@ esp_err_t h_mood(httpd_req_t *req)
 
 esp_err_t h_palette(httpd_req_t *req)
 {
-    if (!web_authorize(req, false, true)) return web_send_401(req);
+    if (!web_authorize(req)) return web_send_401(req);
     esp_err_t rc;
     cJSON *root = web_read_json_obj(req, 512, &rc);
     if (root == NULL) return web_send_read_err(req, rc, "invalid request body\n");
@@ -208,7 +208,7 @@ esp_err_t h_palette(httpd_req_t *req)
 
 esp_err_t h_face_geometry(httpd_req_t *req)
 {
-    if (!web_authorize(req, false, true)) return web_send_401(req);
+    if (!web_authorize(req)) return web_send_401(req);
     esp_err_t rc;
     cJSON *root = web_read_json_obj(req, 512, &rc);
     if (root == NULL) return web_send_read_err(req, rc, "invalid request body\n");
@@ -228,7 +228,7 @@ esp_err_t h_face_geometry(httpd_req_t *req)
 /* --- POST /behavior -------------------------------------------------- */
 esp_err_t h_behavior(httpd_req_t *req)
 {
-    if (!web_authorize(req, false, true)) return web_send_401(req);
+    if (!web_authorize(req)) return web_send_401(req);
     esp_err_t rc;
     cJSON *root = web_read_json_obj(req, 512, &rc);
     if (root == NULL) return web_send_read_err(req, rc, "invalid request body\n");
@@ -244,7 +244,7 @@ esp_err_t h_behavior(httpd_req_t *req)
 /* --- POST /motion, /dance -------------------------------------------- */
 esp_err_t h_motion(httpd_req_t *req)
 {
-    if (!web_authorize(req, false, true)) return web_send_401(req);
+    if (!web_authorize(req)) return web_send_401(req);
     esp_err_t rc;
     cJSON *root = web_read_json_obj(req, 512, &rc);
     if (root == NULL) return web_send_read_err(req, rc, "invalid request body\n");
@@ -263,7 +263,7 @@ esp_err_t h_motion(httpd_req_t *req)
 
 esp_err_t h_dance(httpd_req_t *req)
 {
-    if (!web_authorize(req, false, true)) return web_send_401(req);
+    if (!web_authorize(req)) return web_send_401(req);
     char *body = NULL;
     esp_err_t rc = web_read_body_alloc(req, APP_DANCE_MAX_BYTES, &body);
     if (rc != ESP_OK) return web_send_read_err(req, rc, "invalid dance script\n");
@@ -279,14 +279,14 @@ esp_err_t h_dance(httpd_req_t *req)
 /* --- zero-body control routes ---------------------------------------- */
 esp_err_t h_reset(httpd_req_t *req)
 {
-    if (!web_authorize(req, false, true)) return web_send_401(req);
+    if (!web_authorize(req)) return web_send_401(req);
     app_core_reset();
     return web_send_204(req);
 }
 
 esp_err_t h_listen(httpd_req_t *req)
 {
-    if (!web_authorize(req, false, true)) return web_send_401(req);
+    if (!web_authorize(req)) return web_send_401(req);
     uint32_t duration = APP_LISTEN_DEFAULT_MS;
     if (req->content_len > 0) {
         esp_err_t rc;
@@ -303,7 +303,7 @@ esp_err_t h_listen(httpd_req_t *req)
 
 esp_err_t h_pair(httpd_req_t *req)
 {
-    if (!web_authorize(req, false, true)) return web_send_401(req);
+    if (!web_authorize(req)) return web_send_401(req);
     uint32_t duration = APP_PAIR_DEFAULT_MS;
     if (req->content_len > 0) {
         esp_err_t rc;
@@ -320,21 +320,21 @@ esp_err_t h_pair(httpd_req_t *req)
 
 esp_err_t h_sleep(httpd_req_t *req)
 {
-    if (!web_authorize(req, false, true)) return web_send_401(req);
+    if (!web_authorize(req)) return web_send_401(req);
     app_core_sleep();
     return web_send_204(req);
 }
 
 esp_err_t h_wake(httpd_req_t *req)
 {
-    if (!web_authorize(req, false, true)) return web_send_401(req);
+    if (!web_authorize(req)) return web_send_401(req);
     app_core_wake();
     return web_send_204(req);
 }
 
 esp_err_t h_toast(httpd_req_t *req)
 {
-    if (!web_authorize(req, false, true)) return web_send_401(req);
+    if (!web_authorize(req)) return web_send_401(req);
     esp_err_t rc;
     cJSON *root = web_read_json_obj(req, 1024, &rc);
     if (root == NULL) return web_send_read_err(req, rc, "invalid toast\n");
@@ -355,7 +355,7 @@ esp_err_t h_toast(httpd_req_t *req)
 /* --- POST /head/offsets ---------------------------------------------- */
 esp_err_t h_head_offsets_post(httpd_req_t *req)
 {
-    if (!web_authorize(req, false, true)) return web_send_401(req);
+    if (!web_authorize(req)) return web_send_401(req);
     esp_err_t rc;
     cJSON *root = web_read_json_obj(req, 512, &rc);
     if (root == NULL) return web_send_read_err(req, rc, "invalid request body\n");

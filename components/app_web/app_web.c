@@ -215,6 +215,10 @@ void app_web_start_guard(void)
 }
 
 /* --- route table ----------------------------------------------------- */
+/* Route registration carries NO auth fields: which of these routes are
+ * always-auth is decided solely by WEB_ALWAYS_AUTH in app_web_auth.c
+ * (POST /restart, POST /factory-reset, POST /firmware/update,
+ * GET /settings/backup). */
 static const httpd_uri_t s_routes[] = {
     {.uri = "/", .method = HTTP_GET, .handler = h_root},
     {.uri = "/index.html", .method = HTTP_GET, .handler = h_root},

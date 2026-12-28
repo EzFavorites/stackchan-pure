@@ -29,8 +29,8 @@ esp_err_t web_send_read_err(httpd_req_t *req, esp_err_t rc, const char *what);
 cJSON *web_read_json_obj(httpd_req_t *req, size_t max, esp_err_t *rc);
 
 bool web_current_token(char *out, size_t cap);
-bool web_bearer_matches(httpd_req_t *req, const char *token);
-bool web_authorize(httpd_req_t *req, bool destructive, bool record);
+bool web_authorize(httpd_req_t *req);
+bool web_authorize_quiet(httpd_req_t *req);
 
 bool web_jfail(perr_t *e, const char *d);
 bool web_only_keys(const cJSON *obj, const char *const *allowed, size_t n, perr_t *e);

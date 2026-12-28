@@ -1,4 +1,5 @@
 #include "app_web_internal.h"
+#include "app_web_auth.h"
 
 /* HTTP response/body helpers, auth gate and JSON request parsers shared by
  * every app_web route module and by app_mcp. Moved out of the old monolithic
@@ -96,48 +97,16 @@ esp_err_t web_send_read_err(httpd_req_t *req, esp_err_t rc, const char *what)
 /* --- auth ------------------------------------------------------------ */
 bool web_current_token(char *out, size_t cap)
 {
-    /* Bounded 20 ms wait on the settings lock: auth must never sit behind a
+    /* Bounded 100 ms wait on the settings lock: auth must never sit behind a
      * stalled SD writer on the httpd or rescue task. */
     return app_settings_current_token(out, cap);
 }
 
-bool web_bearer_matches(httpd_req_t *req, const char *token)
-{
-    char buf[256];
-    size_t len = httpd_req_get_hdr_value_len(req, "Authorization");
-    if (len == 0 || len >= sizeof(buf)) return false;
-    if (httpd_req_get_hdr_value_str(req, "Authorization", buf, sizeof(buf)) != ESP_OK) {
-        return false;
-    }
-    const char *prefix = "Bearer ";
-    if (strncmp(buf, prefix, 7) != 0) return false;
-    const char *provided = buf + 7;
-    size_t a = strlen(provided);
-    size_t b = strlen(token);
-    if (a != b) return false;
-    unsigned char diff = 0;
-    for (size_t i = 0; i < a; ++i) {
-        diff |= (unsigned char)(provided[i] ^ token[i]);
-    }
-    return diff == 0;
-}
-
 bool app_web_bearer_ok(const char *authorization_header)
 {
-    if (authorization_header == NULL) return false;
     char token[192];
     if (!web_current_token(token, sizeof(token))) return false;
-    const char *prefix = "Bearer ";
-    if (strncmp(authorization_header, prefix, 7) != 0) return false;
-    const char *provided = authorization_header + 7;
-    size_t a = strlen(provided);
-    size_t b = strlen(token);
-    if (a != b) return false;
-    unsigned char diff = 0;
-    for (size_t i = 0; i < a; ++i) {
-        diff |= (unsigned char)(provided[i] ^ token[i]);
-    }
-    return diff == 0;
+    return web_bearer_value_matches(authorization_header, token);
 }
 
 static const char *method_name(httpd_method_t m)
@@ -151,32 +120,75 @@ static const char *method_name(httpd_method_t m)
     }
 }
 
-/* Returns true when the request may proceed.
- *
- * Auth policy — matches the original dashboard's expectation: the bearer
- * token guards only destructive lifecycle routes (/restart,
- * /factory-reset, /firmware/update) and the unredacted settings backup.
- * Everyday controls — emotion / expression animation, audio playback,
- * volume, motion, look-at, dance, settings — stay open on the LAN even
- * when a token is configured: a token must not turn every playback or
- * animation button into a 401 prompt.
- * Destructive routes always require a configured non-empty token.
- * Successful allowed writes are recorded in the event ring. */
-bool web_authorize(httpd_req_t *req, bool destructive, bool record)
+/* Read the Authorization header into `buf` (cap bytes). Returns NULL when
+ * absent or too long to compare — the same cap the old inline compare used
+ * (>= sizeof(buf) bytes -> false, so nothing larger is ever compared). */
+static const char *web_auth_header_value(httpd_req_t *req, char *buf, size_t cap)
 {
-    char token[192];
-    bool ok;
-    if (destructive) {
-        ok = web_current_token(token, sizeof(token)) && web_bearer_matches(req, token);
-    } else {
-        ok = true;
+    size_t len = httpd_req_get_hdr_value_len(req, "Authorization");
+    if (len == 0 || len >= cap) return NULL;
+    if (httpd_req_get_hdr_value_str(req, "Authorization", buf, cap) != ESP_OK) {
+        return NULL;
     }
-    if (ok && record) {
+    return buf;
+}
+
+/* Shared auth decision. `do_record` enables the event-ring record for
+ * non-GET writes / always-auth routes (the same set the old call sites
+ * recorded). `log_unconfigured` preserves the one historical ESP_LOGW for
+ * POST /firmware/update when no token is configured; no other route ever
+ * logged that, so it stays off for them. */
+static bool web_authorize_common(httpd_req_t *req, bool do_record, bool log_unconfigured)
+{
+    const char *method = method_name(req->method);
+    bool needs = web_route_needs_token(method, req->uri);
+    bool ok = true;
+    if (needs) {
+        char token[192];
+        if (!web_current_token(token, sizeof(token))) {
+            if (log_unconfigured) {
+                ESP_LOGW(TAG, "POST /firmware/update — auth token not configured");
+            }
+            ok = false;
+        } else {
+            char hdr[256];
+            const char *header = web_auth_header_value(req, hdr, sizeof(hdr));
+            ok = web_bearer_value_matches(header, token);
+        }
+    }
+    /* Record rule reproduces the historical 29 call sites: every non-GET
+     * write and the always-auth GET /settings/backup record once; read-only
+     * GET routes don't call authorize so never reach here. */
+    bool record = (req->method != HTTP_GET) || needs;
+    if (ok && do_record && record) {
         char msg[128];
-        snprintf(msg, sizeof(msg), "%.12s %.80s", method_name(req->method), req->uri);
+        snprintf(msg, sizeof(msg), "%.12s %.80s", method, req->uri);
         app_health_record(APP_EVENT_CONTROL, msg);
     }
     return ok;
+}
+
+/* Returns true when the request may proceed.
+ *
+ * Auth policy — single source of truth is WEB_ALWAYS_AUTH in
+ * app_web_auth.c: the bearer token guards only the four always-auth
+ * (destructive lifecycle) routes. Everyday controls — emotion / expression
+ * animation, audio playback, volume, motion, look-at, dance, settings —
+ * stay open on the LAN even when a token is configured: a token must not
+ * turn every playback or animation button into a 401 prompt.
+ * Always-auth routes require a configured non-empty token.
+ * Successful allowed writes are recorded in the event ring. */
+bool web_authorize(httpd_req_t *req)
+{
+    return web_authorize_common(req, true, false);
+}
+
+/* Same gate without recording an event; used only by POST /firmware/update,
+ * which already records its own post-upload "POST /firmware/update %u bytes"
+ * line. Preserves the historical unconfigured-token ESP_LOGW. */
+bool web_authorize_quiet(httpd_req_t *req)
+{
+    return web_authorize_common(req, false, true);
 }
 
 /* --- JSON helpers ---------------------------------------------------- */

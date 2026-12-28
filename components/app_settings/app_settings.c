@@ -368,6 +368,13 @@ bool app_settings_loaded(void)
     return s_loaded;
 }
 
+/* A compile-time token must fit the persisted settings field; otherwise
+ * strlcpy would silently truncate it and the truncated value would become
+ * the real token (CONFIG_APP_WEB_TOKEN="" by default, so this never trips
+ * on a normal build). */
+_Static_assert(sizeof(CONFIG_APP_WEB_TOKEN) <= sizeof(((app_settings_t *)0)->token),
+               "compile-time token exceeds the settings token field");
+
 bool app_settings_current_token(char *out, size_t cap)
 {
     if (out == NULL || cap == 0) return false;

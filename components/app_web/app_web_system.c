@@ -16,7 +16,7 @@ esp_err_t h_settings(httpd_req_t *req)
 esp_err_t h_settings_backup(httpd_req_t *req)
 {
     /* Unredacted config (Wi-Fi PSK + auth token) stays behind the gate. */
-    if (!web_authorize(req, true, true)) return web_send_401(req);
+    if (!web_authorize(req)) return web_send_401(req);
     char *json = app_settings_render_json(false);
     if (json == NULL) {
         return web_send_text_status(req, "503 Service Unavailable", "config snapshot unavailable\n");
@@ -26,7 +26,7 @@ esp_err_t h_settings_backup(httpd_req_t *req)
 
 esp_err_t h_settings_put(httpd_req_t *req)
 {
-    if (!web_authorize(req, false, true)) return web_send_401(req);
+    if (!web_authorize(req)) return web_send_401(req);
     char *body = NULL;
     esp_err_t rc = web_read_body_alloc(req, 4096, &body);
     if (rc != ESP_OK) return web_send_read_err(req, rc, "invalid request body\n");
@@ -53,7 +53,7 @@ esp_err_t h_settings_put(httpd_req_t *req)
 /* --- POST /boot/mode ------------------------------------------------- */
 esp_err_t h_boot_mode_post(httpd_req_t *req)
 {
-    if (!web_authorize(req, false, true)) return web_send_401(req);
+    if (!web_authorize(req)) return web_send_401(req);
     char *body = NULL;
     esp_err_t rc = web_read_body_alloc(req, 512, &body);
     if (rc != ESP_OK) {
@@ -96,7 +96,7 @@ esp_err_t h_crash_get(httpd_req_t *req)
 
 esp_err_t h_crash_clear(httpd_req_t *req)
 {
-    if (!web_authorize(req, false, true)) return web_send_401(req);
+    if (!web_authorize(req)) return web_send_401(req);
     if (!bsp_sd_mounted()) {
         return web_send_text_status(req, "503 Service Unavailable", "no SD card mounted\n");
     }
@@ -113,7 +113,7 @@ esp_err_t h_crash_clear(httpd_req_t *req)
 /* --- camera routes --------------------------------------------------- */
 esp_err_t h_camera_mode(httpd_req_t *req)
 {
-    if (!web_authorize(req, false, true)) return web_send_401(req);
+    if (!web_authorize(req)) return web_send_401(req);
     esp_err_t rc;
     cJSON *root = web_read_json_obj(req, 512, &rc);
     if (root == NULL) return web_send_read_err(req, rc, "invalid request body\n");
@@ -128,7 +128,7 @@ esp_err_t h_camera_mode(httpd_req_t *req)
 
 esp_err_t h_camera_capture(httpd_req_t *req)
 {
-    if (!web_authorize(req, false, true)) return web_send_401(req);
+    if (!web_authorize(req)) return web_send_401(req);
     app_camera_request_capture();
     app_health_record(APP_EVENT_CONTROL, "camera capture requested");
     return web_send_text_status(req, "202 Accepted", "capture queued\n");
@@ -216,7 +216,7 @@ static void schedule_restart(void)
 
 esp_err_t h_restart(httpd_req_t *req)
 {
-    if (!web_authorize(req, true, true)) return web_send_401(req);
+    if (!web_authorize(req)) return web_send_401(req);
     app_health_record(APP_EVENT_LIFECYCLE, "restart requested");
     esp_err_t err = web_send_text_status(req, "202 Accepted", "rebooting\n");
     schedule_restart();
@@ -225,7 +225,7 @@ esp_err_t h_restart(httpd_req_t *req)
 
 esp_err_t h_factory_reset(httpd_req_t *req)
 {
-    if (!web_authorize(req, true, true)) return web_send_401(req);
+    if (!web_authorize(req)) return web_send_401(req);
     char *body = NULL;
     esp_err_t rc = web_read_body_alloc(req, 512, &body);
     if (rc != ESP_OK) {
@@ -271,14 +271,10 @@ esp_err_t h_factory_reset(httpd_req_t *req)
 esp_err_t h_firmware_update(httpd_req_t *req)
 {
     /* Always-auth first: non-empty configured token required, even when
-     * OTA is compiled out, so an unauthenticated caller always sees 401. */
-    char token[192];
-    bool have_token = web_current_token(token, sizeof(token));
-    if (!have_token) {
-        ESP_LOGW(TAG, "POST /firmware/update — auth token not configured");
-        return web_send_401(req);
-    }
-    if (!web_bearer_matches(req, token)) {
+     * OTA is compiled out, so an unauthenticated caller always sees 401.
+     * web_authorize_quiet preserves the historical unconfigured-token
+     * ESP_LOGW and does not add a second POST /firmware/update event. */
+    if (!web_authorize_quiet(req)) {
         return web_send_401(req);
     }
 
