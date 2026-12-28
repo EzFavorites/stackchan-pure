@@ -10,14 +10,22 @@
 #   6. flash is per-partition chunks: a stubbed espflash is called once per
 #      partition (0x0/0x8000/0xD000/0x20000, +0xE00000 when srmodels.bin
 #      exists), never with a merged.bin; a failing block exits nonzero with a
-#      download-mode recovery hint
+#      download-mode recovery hint. The runs are hermetic: a pre-existing real
+#      build/srmodels/srmodels.bin is moved aside for the 4-block case and
+#      restored for the 5-block case (restored on failure too, via the EXIT
+#      trap), so the test passes with or without real build artifacts.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 PY="$ROOT/tools/serial_guard.py"
 SH="$ROOT/tools/device.sh"
 TMP="$(mktemp -d "${TMPDIR:-/tmp}/sc_device_ops.XXXXXX")"
-trap 'rm -rf "$TMP"' EXIT
+trap 'if [ "${srmodels_in_tmp:-0}" -eq 1 ] && [ -f "$TMP/srmodels.saved.bin" ] &&
+         [ ! -e "$ROOT/build/srmodels/srmodels.bin" ]; then
+          mkdir -p "$ROOT/build/srmodels"
+          mv "$TMP/srmodels.saved.bin" "$ROOT/build/srmodels/srmodels.bin"
+      fi
+      rm -rf "$TMP"' EXIT
 
 fail() { echo "FAIL: $*" >&2; exit 1; }
 
@@ -146,6 +154,15 @@ run_flash() { # $1 = espflash log file
     "$SH" flash "$TMP/fakeport" > "$TMP/flash.out" 2>&1
 }
 
+# Hermetic 4-block case: move a pre-existing real build/srmodels/srmodels.bin
+# aside for now (otherwise the stub would get a 5th write-bin call); the EXIT
+# trap restores it if the test bails early.
+srmodels_in_tmp=0
+if [ -f "$ROOT/build/srmodels/srmodels.bin" ]; then
+    mv "$ROOT/build/srmodels/srmodels.bin" "$TMP/srmodels.saved.bin"
+    srmodels_in_tmp=1
+fi
+
 # Success: 4 partitions, one write-bin call each, no merged.bin anywhere.
 : > "$TMP/flash.log"
 run_flash "$TMP/flash.log" || { cat "$TMP/flash.out"; fail "flash with stub espflash should succeed"; }
@@ -162,9 +179,13 @@ fi
 grep -q "OK: /health.version matches git HEAD" "$TMP/flash.out" || { cat "$TMP/flash.out"; fail "flash should report the version match"; }
 echo "ok"
 
-# srmodels.bin present -> 5th block at 0xE00000.
+# srmodels.bin present -> 5th block at 0xE00000. Restore the moved-aside real
+# one, or create a fake one when no real build/ exists.
 srmodels_made=0
-if [ ! -f "$ROOT/build/srmodels/srmodels.bin" ]; then
+if [ "${srmodels_in_tmp:-0}" -eq 1 ]; then
+    mv "$TMP/srmodels.saved.bin" "$ROOT/build/srmodels/srmodels.bin"
+    srmodels_in_tmp=0
+else
     mkdir -p "$ROOT/build/srmodels"
     printf 'fake' > "$ROOT/build/srmodels/srmodels.bin"
     srmodels_made=1
