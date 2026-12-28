@@ -298,9 +298,9 @@ const EN: Record<string, string> = {
   "telemetry.title": "Telemetry",
   "telemetry.empty.title": "No telemetry yet",
   "telemetry.empty.hint":
-    "Cards fill in once samples arrive on /state/stream.",
+    "Cards fill in once samples arrive on /state.",
   "telemetry.hint":
-    "Client-side ring buffer of the last ~2 min of /state SSE samples; resets on reload.",
+    "Client-side ring buffer of the last ~2 min of /state poll samples; resets on reload.",
   "spark.battery": "BATTERY · LAST 2m",
   "spark.volume": "VOLUME · LAST 2m",
   "spark.pan": "PAN · LAST 2m",
@@ -630,8 +630,8 @@ const ZH: Record<string, string> = {
 
   "telemetry.title": "遥测",
   "telemetry.empty.title": "暂无遥测数据",
-  "telemetry.empty.hint": "样本通过 /state/stream 送达后卡片即会填充。",
-  "telemetry.hint": "客户端环形缓冲区，保存最近约 2 分钟的 /state SSE 样本；刷新页面即重置。",
+  "telemetry.empty.hint": "样本通过 /state 轮询送达后卡片即会填充。",
+  "telemetry.hint": "客户端环形缓冲区，保存最近约 2 分钟的 /state 轮询样本；刷新页面即重置。",
   "spark.battery": "电池 · 最近 2 分钟",
   "spark.volume": "音量 · 最近 2 分钟",
   "spark.pan": "水平 · 最近 2 分钟",

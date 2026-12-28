@@ -103,7 +103,7 @@ export function refreshAuthStatus(): void {
     });
 }
 
-// Rolling window of SSE samples. ~2 min at the firmware's ~1 Hz cadence;
+// Rolling window of poll samples. ~2 min at the 1 Hz poll cadence;
 // the sparkline components pick whichever slice they need.
 export type Sample = {
   t: number;
@@ -143,39 +143,45 @@ export function series<K extends keyof Sample>(key: K): number[] {
 }
 
 export function connectStream(): void {
-  // Exponential backoff with jitter for reconnects. Fixed 1.5 s
-  // before this change meant every open dashboard tab pounded the
-  // firmware at 0.67 Hz whenever it was offline; bursts from N
-  // tabs would amplify under restart. Resets to the floor on
-  // every successful open so a healthy stream re-arms the curve.
-  const BACKOFF_MIN_MS = 1500;
-  const BACKOFF_MAX_MS = 30000;
+  // Poll GET /state instead of holding an EventSource on /state/stream.
+  //
+  // The firmware's stream endpoint is a one-shot SSE: it emits a single
+  // `data: {state}` frame, then closes the response (httpd is single-task
+  // and must return promptly for the control routes). A closed response
+  // fires EventSource's `onerror` even on a normal server-side close, so
+  // the dashboard saw every successful snapshot as "link down" and the
+  // retry backoff decayed telemetry to one sample per ~30 s. Polling
+  // matches the one-shot semantics: each fetch is a full snapshot.
+  //
+  // Exponential backoff with jitter on failure. A healthy device polls
+  // once per second; failures back off 1 s -> 5 s so an offline device is
+  // not hammered. Backoff resets on every successful poll.
+  const POLL_INTERVAL_MS = 1000;
+  const FETCH_TIMEOUT_MS = 2000;
+  const BACKOFF_MIN_MS = 1000;
+  const BACKOFF_MAX_MS = 5000;
   let backoff = BACKOFF_MIN_MS;
-  const open = () => {
-    const es = new EventSource("/state/stream");
-    es.onopen = () => {
+
+  const poll = async () => {
+    try {
+      const res = await fetch("/state", { signal: AbortSignal.timeout(FETCH_TIMEOUT_MS) });
+      if (!res.ok) throw new Error(`state fetch ${res.status}`);
+      const snap = (await res.json()) as AvatarSnapshot;
+      setSnapshot(snap);
+      pushSample(snap);
       setConn("ok");
       backoff = BACKOFF_MIN_MS;
-    };
-    es.onerror = () => {
+    } catch {
       setConn("bad");
-      es.close();
-      // ±25% jitter so N tabs reconnecting after a firmware
-      // restart fan out across the back-off window instead of
-      // synchronising on the boundary.
+      // ±25% jitter so N tabs recovering after a firmware restart fan out
+      // across the back-off window instead of synchronising on the boundary.
       const jitter = backoff * (0.75 + Math.random() * 0.5);
-      setTimeout(open, jitter);
       backoff = Math.min(backoff * 2, BACKOFF_MAX_MS);
-    };
-    es.onmessage = (ev) => {
-      try {
-        const snap = JSON.parse(ev.data) as AvatarSnapshot;
-        setSnapshot(snap);
-        pushSample(snap);
-      } catch {
-        // SSE payloads occasionally arrive partial during reconnect; drop.
-      }
-    };
+      setTimeout(() => void poll(), jitter);
+      return;
+    }
+    setTimeout(() => void poll(), POLL_INTERVAL_MS);
   };
-  open();
+
+  void poll();
 }
