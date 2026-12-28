@@ -17,7 +17,7 @@
 ./tools/device.sh preflight [--strict]   # 动手前体检（只读）
 ./tools/device.sh ports                  # 列出候选串口
 ./tools/device.sh guard [PORT]           # 拒绝被占用的串口（ONE READER）
-./tools/device.sh flash [PORT]           # 单次连接写 4 分区 + 版本核对
+./tools/device.sh flash [PORT]           # 分区分块写 + 版本核对
 ./tools/device.sh log [SEC] [MODE] [PORT]  # 抓串口日志（MODE: boot/live）
 ./tools/device.sh monitor [PORT]         # 交互式控制台
 ```
@@ -62,14 +62,26 @@
 
 ## 3. 烧录后版本核对
 
-`flash` 写完后**必须**核对 `GET /health.version` 与当前 `git rev-parse --short HEAD`
+`flash` **逐分区分块写**：每个分区一次独立的 `espflash write-bin` 连接
+（`0x0` bootloader、`0x8000` partition-table、`0xD000` ota_data、`0x20000` app，
+有 `build/srmodels/srmodels.bin` 再写 `0xE00000`），每块失败重试 3 次、间隔 2 s。
+**不要**合成 `build/merged.bin` 一次写 15 MB：USB-Serial-JTAG 上单次大连接在
+deflate 中途稳定超时（2026-12-28 实测 3 次自动重试 + 手动 + 不同 baud 全挂），
+失败后设备可能停在 download 模式（HTTP 不可达、无 app）。分块写每块秒级成功、
+每块独立 reset/连接，最后一块 `--after hard-reset` 启动 app。
+
+写完后**必须**核对 `GET /health.version` 与当前 `git rev-parse --short HEAD`
 一致；不一致就报错退出（并提示可能是烧了旧固件）。ESP-IDF 把 `PROJECT_VER` 设为
 `git describe --tags --always --dirty`（本仓库无 tag），所以同时接受短 SHA 与
 带 `-dirty` 的 describe 串，保证干净/脏工作树都正确核对。
 
 ```bash
-./tools/device.sh flash   # 单次连接写 4 分区 + 自动等 /health + 版本核对
+./tools/device.sh flash   # 分区分块写 + 自动等 /health + 版本核对
 ```
+
+若某块失败后设备停在 download 模式（HTTP 不可达）：先硬复位
+`./tools/device.sh log 10 boot`，再重跑 `./tools/device.sh flash`；不要手动切
+DTR/RTS（会 USB 复位芯片）。
 
 ## 4. 设备失联：判定与恢复
 
@@ -86,7 +98,8 @@
    这**不是** Kiri 问题，不要先折腾 `kiri engine restart`。
 2. 重跑 `./tools/device.sh preflight`。
 3. 若 ioreg 出现设备但 HTTP 不可达：可能是下载模式（`reset_reason=UsbReset`
-   后 app 未启动），重跑 `./tools/device.sh flash`。
+   后 app 未启动，或大镜像单次写失败后停在 download 模式）。先
+   `./tools/device.sh log 10 boot` 硬复位，再重跑 `./tools/device.sh flash`。
 4. 若 HTTP 在线但版本核对失败：重新 `flash`（确保 build/ 是当前 HEAD 的产物）。
 
 > 千万不要用 pyserial 默认参数去"抓一下串口看有没有输出"——那正是失联的根因。

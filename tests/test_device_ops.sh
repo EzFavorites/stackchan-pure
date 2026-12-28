@@ -7,6 +7,10 @@
 #   4. preflight returns nonzero when the device is not online
 #      (DEVICE_IP=127.0.0.1 --strict)
 #   5. preflight default (report-only) still exits 0 on the same unreachable IP
+#   6. flash is per-partition chunks: a stubbed espflash is called once per
+#      partition (0x0/0x8000/0xD000/0x20000, +0xE00000 when srmodels.bin
+#      exists), never with a merged.bin; a failing block exits nonzero with a
+#      download-mode recovery hint
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -74,5 +78,127 @@ python3 "$ROOT/tests/test_serial_guard_mock.py" >"$TMP/mock.out" 2>&1 || {
     fail "serial_guard mock test failed"
 }
 grep -q "^ok$" "$TMP/mock.out" || fail "serial_guard mock did not report ok"
+echo "ok"
+
+echo "== device ops: flash is per-partition chunks (stub espflash) =="
+# Stub espflash: log each invocation to ESPFLASH_LOG, exit nonzero when
+# ESPFLASH_FAIL is set. The fake port is a regular file so require_port's
+# [ -e ] check passes; serial_guard check passes (no holder on the lock).
+cat > "$TMP/espflash" <<'EOF'
+#!/bin/sh
+[ -n "${ESPFLASH_LOG:-}" ] && printf '%s\n' "$*" >> "$ESPFLASH_LOG"
+[ -n "${ESPFLASH_FAIL:-}" ] && exit 1
+exit 0
+EOF
+chmod +x "$TMP/espflash"
+: > "$TMP/fakeport"
+
+# Create ONLY the missing fake images so a real build/ is never clobbered.
+fake_imgs=()
+for f in build/bootloader/bootloader.bin \
+         build/partition_table/partition-table.bin \
+         build/ota_data_initial.bin \
+         build/stackchan-pure.bin; do
+    if [ ! -f "$ROOT/$f" ]; then
+        mkdir -p "$ROOT/$(dirname "$f")"
+        printf 'fake' > "$ROOT/$f"
+        fake_imgs+=("$f")
+    fi
+done
+
+# Local /health server answering version = current git short HEAD so the
+# flash version check passes in <1 s instead of hitting a real device IP.
+VERSION="$(git -C "$ROOT" rev-parse --short HEAD)"
+python3 - "$TMP/health.port" "$VERSION" <<'PY' &
+import http.server, json, sys
+portfile, version = sys.argv[1], sys.argv[2]
+class H(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        if self.path == "/health":
+            body = json.dumps({"uptime_ms": 1, "version": version,
+                               "reset_reason": "test"}).encode()
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(body)
+        else:
+            self.send_response(404)
+            self.end_headers()
+    def log_message(self, *a):
+        pass
+srv = http.server.HTTPServer(("127.0.0.1", 0), H)
+with open(portfile, "w") as f:
+    f.write(str(srv.server_address[1]))
+srv.serve_forever()
+PY
+SRV_PID=$!
+for _ in 1 2 3 4 5 6 7 8 9 10; do
+    [ -s "$TMP/health.port" ] && break
+    sleep 0.5
+done
+[ -s "$TMP/health.port" ] || { kill "$SRV_PID" 2>/dev/null; fail "test /health server did not start"; }
+HPORT="$(cat "$TMP/health.port")"
+
+run_flash() { # $1 = espflash log file
+    ESPFLASH="$TMP/espflash" ESPFLASH_LOG="$1" \
+    DEVICE_IP="127.0.0.1:$HPORT" \
+    "$SH" flash "$TMP/fakeport" > "$TMP/flash.out" 2>&1
+}
+
+# Success: 4 partitions, one write-bin call each, no merged.bin anywhere.
+: > "$TMP/flash.log"
+run_flash "$TMP/flash.log" || { cat "$TMP/flash.out"; fail "flash with stub espflash should succeed"; }
+[ "$(grep -c 'write-bin' "$TMP/flash.log")" -eq 4 ] || { cat "$TMP/flash.log"; fail "expected exactly 4 per-block write-bin calls"; }
+grep -q '0x0 build/bootloader/bootloader.bin' "$TMP/flash.log" || fail "missing bootloader block (0x0)"
+grep -q '0x8000 build/partition_table/partition-table.bin' "$TMP/flash.log" || fail "missing partition-table block (0x8000)"
+grep -q '0xD000 build/ota_data_initial.bin' "$TMP/flash.log" || fail "missing ota_data block (0xD000)"
+grep -q '0x20000 build/stackchan-pure.bin' "$TMP/flash.log" || fail "missing app block (0x20000)"
+if grep -q 'merged.bin' "$TMP/flash.log"; then
+    cat "$TMP/flash.log"
+    fail "flash must never write a merged.bin"
+fi
+[ ! -f "$ROOT/build/merged.bin" ] || fail "flash must not create build/merged.bin"
+grep -q "OK: /health.version matches git HEAD" "$TMP/flash.out" || { cat "$TMP/flash.out"; fail "flash should report the version match"; }
+echo "ok"
+
+# srmodels.bin present -> 5th block at 0xE00000.
+srmodels_made=0
+if [ ! -f "$ROOT/build/srmodels/srmodels.bin" ]; then
+    mkdir -p "$ROOT/build/srmodels"
+    printf 'fake' > "$ROOT/build/srmodels/srmodels.bin"
+    srmodels_made=1
+fi
+: > "$TMP/flash2.log"
+run_flash "$TMP/flash2.log" || { cat "$TMP/flash.out"; fail "flash with srmodels should succeed"; }
+[ "$(grep -c 'write-bin' "$TMP/flash2.log")" -eq 5 ] || { cat "$TMP/flash2.log"; fail "expected 5 blocks when srmodels.bin exists"; }
+grep -q '0xE00000 build/srmodels/srmodels.bin' "$TMP/flash2.log" || fail "missing srmodels block (0xE00000)"
+if [ "$srmodels_made" -eq 1 ]; then
+    rm -f "$ROOT/build/srmodels/srmodels.bin"
+    rmdir "$ROOT/build/srmodels" 2>/dev/null || true
+fi
+echo "ok"
+
+# Failing block: nonzero exit, download-mode recovery hint, only the first
+# block attempted (FLASH_RETRY_COUNT=1 keeps this path fast).
+: > "$TMP/flashfail.log"
+if ESPFLASH="$TMP/espflash" ESPFLASH_LOG="$TMP/flashfail.log" \
+    ESPFLASH_FAIL=1 FLASH_RETRY_COUNT=1 FLASH_RETRY_SLEEP=0 \
+    DEVICE_IP="127.0.0.1:$HPORT" \
+    "$SH" flash "$TMP/fakeport" > "$TMP/flashfail.out" 2>&1; then
+    fail "flash should fail when espflash fails"
+fi
+grep -q 'log 10 boot' "$TMP/flashfail.out" || { cat "$TMP/flashfail.out"; fail "failed flash should hint at hard-reset via log 10 boot"; }
+[ "$(grep -c 'write-bin' "$TMP/flashfail.log")" -eq 1 ] || fail "a failed first block must stop the flash"
+grep -q '0x0 build/bootloader/bootloader.bin' "$TMP/flashfail.log" || fail "first attempted block must be the bootloader"
+
+# Restore any fake images the test created (list may be empty: a real
+# build/ was already present).
+for f in ${fake_imgs[@]+"${fake_imgs[@]}"}; do
+    rm -f "$ROOT/$f"
+    rmdir "$ROOT/$(dirname "$f")" 2>/dev/null || true
+done
+kill "$SRV_PID" 2>/dev/null || true
+wait "$SRV_PID" 2>/dev/null || true
 echo "ok"
 echo "all device_ops tests passed"

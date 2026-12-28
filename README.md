@@ -75,7 +75,8 @@ npm run build           # dist/index.html + dist/index.html.gz（把更新后的
   `cat` 直接开串口——pyserial 默认 `dtr=True/rts=True` 会 USB 复位 ESP32-S3
   USB-Serial-JTAG（2026-12-25 失联事故根因）。
   - Kiri Docker VM 的 USB 透传对 `esptool` 不可靠；烧录只走 `./tools/device.sh flash`
-    （`espflash` + `build/merged.bin` 单次连接写 4 分区），不要再容器内 `esptool.py`。
+    （`espflash` 分区分块写，每分区一次独立连接；不合成 15 MB `merged.bin`，
+    单次大连接在 USB-Serial-JTAG 上稳定超时），不要再容器内 `esptool.py`。
 - 主机端测试（无需设备）：
 
 ```bash

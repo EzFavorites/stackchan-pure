@@ -24,8 +24,11 @@
 1. **单一 reader**：`espflash` 附着串口时，绝不能再开 `cat`/python/screen 去读同一个口。
    第二次 open 会拉 DTR，把芯片拽进下载模式，日志立刻断。
 2. **不要手动切 DTR/RTS**：让工具负责复位，不要自己 toggle 控制线。
-3. **flash 用 `usb_reset` 且单次连接**：4 个分区按地址合成 `build/merged.bin`，
-   一次 `espflash write-bin -b usb-reset` 写完，不再分 4 次连接。
+3. **flash 分区分块写**：每个分区一次独立 `espflash write-bin -b usb-reset`，
+   **不要**合成 `build/merged.bin` 一次写 15 MB——USB-Serial-JTAG 上单次大连接
+   在 deflate 中途稳定超时（2026-12-28 实测 3 次自动重试 + 手动 + 不同 baud
+   全挂），失败后设备可能停在 download 模式。分块写每块秒级成功，最后一块
+   `--after hard-reset` 启动 app。
 4. **monitor/log 不能用 `-b usb-reset`**：它能连上但收不到 app 串口输出；
    必须用 espflash 默认复位 + `--after hard-reset`。
 5. **烧录只走 `./tools/device.sh flash`，禁止手工拼 espflash / 切 DTR-RTS**：
@@ -64,9 +67,10 @@ cd /Users/unique/Desktop/github/stackchan-kai/firmware-c
 ./tools/device.sh flash
 ```
 
-脚本把四个分区按地址合成 `build/merged.bin`（`0x0` bootloader、`0x8000`
-partition table、`0xd000` ota_data、`0x20000` app），单次连接写入并 hard-reset
-进 app。网站 HTML 已编进 app，不单独烧。
+脚本逐分区分块写：每个分区一次独立 `espflash write-bin` 连接（`0x0` bootloader、`0x8000`
+partition table、`0xd000` ota_data、`0x20000` app；有 `build/srmodels/srmodels.bin` 再写
+`0xE00000`），每块独立 reset/连接，最后一块 hard-reset 进 app；**不合成**
+`build/merged.bin`（单次 15 MB 大连接在 USB-Serial-JTAG 上稳定超时）。网站 HTML 已编进 app，不单独烧。
 （烧录会擦掉当前 flash 里的旧 bench/audio_bench，正好停掉循环播放。）
 
 ## 3. 抓日志（一条命令，自动落盘）

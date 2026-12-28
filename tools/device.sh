@@ -13,10 +13,11 @@
 # HARD RULES (learned from real failures, do not break these):
 #   1. ONE READER ONLY. Never run `cat`/python/screen while espflash is
 #      attached. A second open asserts DTR and resets the chip.
-#   2. FLASH merges the 4 partition images by address into build/merged.bin
-#      and writes it in ONE espflash connection (`-b usb_reset`). Kiri's
-#      Docker VM cannot pass through macOS serial devices, so esptool in
-#      Docker is not usable here.
+#   2. FLASH writes each partition in its OWN espflash connection (per-block
+#      `write-bin`, never one 15 MB merged.bin). A single large connection on
+#      the USB-Serial-JTAG reliably times out mid-deflate and can leave the
+#      chip stuck in download mode (2026-12-28). Kiri's Docker VM cannot pass
+#      through macOS serial devices, so esptool in Docker is not usable here.
 #   3. MONITOR/LOG must NOT use `-b usb-reset`: it connects but delivers no
 #      app console output. Use espflash monitor default reset + hard-reset.
 #   4. Flash and log are separate steps, never concurrent.
@@ -39,7 +40,7 @@
 #   ./tools/device.sh preflight [--strict]   # read-only health report
 #   ./tools/device.sh ports                 # list candidate serial ports
 #   ./tools/device.sh guard [PORT]          # refuse a busy port (ONE READER)
-#   ./tools/device.sh flash [PORT]          # 1 connection, all 4 partitions
+#   ./tools/device.sh flash [PORT]          # per-partition writes + version check
 #   ./tools/device.sh log [SEC] [MODE] [PORT]
 #                                           # capture serial log to logs/*.log
 #                                           #   SEC  : seconds, default 20
@@ -391,66 +392,58 @@ cmd_flash() {
     local port
     port="$(require_port "${1:-}")"
 
+    # Partition blocks written one at a time (addr, file, label). Each block is
+    # a SEPARATE espflash connection: one 15 MB merged.bin write on the
+    # USB-Serial-JTAG reliably times out mid-deflate and can leave the chip in
+    # download mode (2026-12-28). Per-block writes are small, complete in
+    # seconds, and each ends with hard-reset so the last one boots the app.
+    local -a addrs=() files=() labels=()
+    addrs+=(0x0);      files+=(build/bootloader/bootloader.bin);           labels+=(bootloader)
+    addrs+=(0x8000);   files+=(build/partition_table/partition-table.bin); labels+=(partition-table)
+    addrs+=(0xD000);   files+=(build/ota_data_initial.bin);                labels+=(ota_data)
+    addrs+=(0x20000);  files+=(build/stackchan-pure.bin);                  labels+=(app)
+    if [ -f "build/srmodels/srmodels.bin" ]; then
+        # Wake-word models partition (0xE00000): flash so a wake-word enable
+        # after this flash actually has a model to load.
+        addrs+=(0xE00000);  files+=(build/srmodels/srmodels.bin);          labels+=(srmodels)
+    fi
+
     # Verify all images exist before touching the device.
-    local -a imgs=(
-        "build/bootloader/bootloader.bin"
-        "build/partition_table/partition-table.bin"
-        "build/ota_data_initial.bin"
-        "build/stackchan-pure.bin"
-    )
     local img
-    for img in "${imgs[@]}"; do
+    for img in "${files[@]}"; do
         if [ ! -f "$img" ]; then
             echo "error: missing image '$img'. Run ./build.sh build first." >&2
             exit 1
         fi
     done
 
-    # Merge into one image at the exact partition addresses, then a SINGLE
-    # connection writes everything. Gap bytes are 0xFF (erased flash).
-    local merged="build/merged.bin"
-    python3 - <<'PY'
-import os
-parts = [
-    (0x00000, "build/bootloader/bootloader.bin"),
-    (0x08000, "build/partition_table/partition-table.bin"),
-    (0x0D000, "build/ota_data_initial.bin"),
-    (0x20000, "build/stackchan-pure.bin"),
-]
-if os.path.isfile("build/srmodels/srmodels.bin"):
-    # Wake-word models partition (0xE00000): flash in the SAME connection
-    # so a wake-word enable after this flash actually has a model to load.
-    parts.append((0xE00000, "build/srmodels/srmodels.bin"))
-end = max(addr + os.path.getsize(path) for addr, path in parts)
-buf = bytearray(b"\xff" * end)
-for addr, path in parts:
-    with open(path, "rb") as f:
-        data = f.read()
-    buf[addr:addr + len(data)] = data
-with open("build/merged.bin", "wb") as f:
-    f.write(buf)
-print(f"merged.bin: {len(buf)} bytes (0x{len(buf):x})")
-PY
-
-    # USB-Serial-JTAG on this Mac occasionally rejects a connect attempt even
-    # though the next one succeeds; retry the same single-connection write
-    # instead of falling back to ad-hoc espflash/ioctl commands.
-    local attempt ok=0
-    for attempt in 1 2 3; do
-        echo "Flashing $port (attempt $attempt/3, ONE connection: bootloader + partition + ota_data + app)..."
-        if "$ESPFLASH_BIN" write-bin -p "$port" -c esp32s3 -b usb-reset --after hard-reset \
-            0x0 "$merged"; then
-            ok=1
-            break
+    # Per-block retry: USB-Serial-JTAG on this Mac occasionally rejects a
+    # connect attempt even though the next one succeeds. Count/interval are
+    # FLASH_RETRY_COUNT / FLASH_RETRY_SLEEP env overrides (tests set these to
+    # 1/0 to keep the failure path fast).
+    local retries="${FLASH_RETRY_COUNT:-3}" delay="${FLASH_RETRY_SLEEP:-2}"
+    local i addr file label attempt ok
+    for i in "${!addrs[@]}"; do
+        addr="${addrs[$i]}"; file="${files[$i]}"; label="${labels[$i]}"
+        ok=0
+        for ((attempt = 1; attempt <= retries; attempt++)); do
+            echo "Flashing $label @ 0x$addr on $port (attempt $attempt/$retries)..."
+            if "$ESPFLASH_BIN" write-bin -p "$port" -c esp32s3 -b usb-reset --after hard-reset \
+                "$addr" "$file"; then
+                ok=1
+                break
+            fi
+            echo "flash $label @ 0x$addr attempt $attempt failed; retrying in ${delay}s..." >&2
+            sleep "$delay"
+        done
+        if [ "$ok" -ne 1 ]; then
+            echo "error: flashing $label @ 0x$addr failed after $retries attempts." >&2
+            echo "       If the device is stuck in download mode (HTTP down, no app)," >&2
+            echo "       hard-reset it with: ./tools/device.sh log 10 boot" >&2
+            echo "       Then re-run ./tools/device.sh flash. Do NOT poke DTR/RTS manually." >&2
+            exit 1
         fi
-        echo "flash attempt $attempt failed; retrying in 2s..." >&2
-        sleep 2
     done
-    if [ "$ok" -ne 1 ]; then
-        echo "error: flash failed after 3 attempts. Do NOT poke DTR/RTS manually;" >&2
-        echo "       check the USB cable/port and re-run ./tools/device.sh flash." >&2
-        exit 1
-    fi
 
     # --- Version check: /health.version must match the current git HEAD. --
     # ESP-IDF embeds PROJECT_VER = `git describe --tags --always --dirty`
