@@ -20,10 +20,10 @@ ESP32-S3 只有 512 KiB 内部 SRAM（部分被 cache/外设/ROM 占用）。实
 
 ## 1. 地址与段划分
 
-- 内部 DRAM：`.dram0.data`（0x3fca5200 起，当前 0x7f58 = 31.8 KiB）+ `.dram0.bss`（0x3fcad158 起，当前 0x54c8 = 21.2 KiB）→ 当前静态内部合计 **53.0 KiB**（6.2u 基线 55.5 KiB，见 §6 口径说明）。
+- 内部 DRAM：`.dram0.data`（0x3fca5400 起，当前 0x7f68 = 31.9 KiB）+ `.dram0.bss`（0x3fcad368 起，当前 0x5540 = 21.3 KiB）→ 当前静态内部合计 **53.2 KiB**（6.2u 基线 55.5 KiB，见 §6 口径说明）。
 - 注意 `.dram0` 内也含 `.rodata.*`（基线 ≈5.0 KiB）与 BT/WiFi 预编译库（map 中经 `EXCLUDE_FILE` 排除，named 行求和偏小，**必须以段头行求和为准**）。
 - PSRAM：`.ext_ram.bss` 0x3c230000 起（基线 0x23798 = 145 KiB）；`.ext_ram.dummy` 0x3c000020（0x22ffe0，占位不实际占用）。
-- 静态内部总量**以 link-map 段头行求和为唯一权威口径**（`.dram0.data` + `.dram0.bss`），nm 的 in-DRAM B/D 符号和仅作交叉参考（会漏 `.rodata` 与预编译库静态，当前 ≈42.9 KiB vs 段头 53.0 KiB）。
+- 静态内部总量**以 link-map 段头行求和为唯一权威口径**（`.dram0.data` + `.dram0.bss`），nm 的 in-DRAM B/D 符号和仅作交叉参考（会漏 `.rodata` 与预编译库静态，当前 ≈43.0 KiB vs 段头 53.2 KiB）。
 
 ## 2. 分层规则（新增/修改组件必须遵守）
 
@@ -32,7 +32,7 @@ ESP32-S3 只有 512 KiB 内部 SRAM（部分被 cache/外设/ROM 占用）。实
 | 内部 DRAM | DMA/ISR 缓冲、spinlock/mutex/queue 句柄、任务 TCB+栈（默认）、WiFi/BT controller、关键控制面 | — |
 | 内部（尽量小） | 热路径小缓冲（<2 KiB） | 大块只读/常量数据 |
 | PSRAM（`EXT_RAM_BSS_ATTR`） | ≥2–4 KiB 非 DMA 缓冲、大静态表 | **绝不内嵌 `portMUX`/semaphore/queue/atomic**（wake ring_lock 事故，commit `ba21e83`） |
-| PSRAM（`task_caps=MALLOC_CAP_SPIRAM\|MALLOC_CAP_8BIT`） | 仅确认无 flash cache-off 冲突的任务栈（见 §5 风险） | 会写 FATFS/SD 的任务（flash 写路径会 `spi_flash_disable_interrupts_caches_and_other_cpu()`） |
+| PSRAM（`xTaskCreatePinnedToCoreWithCaps(…, MALLOC_CAP_SPIRAM\|MALLOC_CAP_8BIT)`，失败 fallback INTERNAL） | 确认无 flash-cache-off 冲突的任务栈（见 §5 风险；SD 写不触发，见 §5.0） | 触发 `spi_flash_disable_interrupts_caches_and_other_cpu()` 的任务（NVS/OTA/flash-partition 写，见 §5.0） |
 
 补充：
 - 队列项只存指针 + 长度，不复制整块数据。
@@ -58,9 +58,48 @@ ESP32-S3 只有 512 KiB 内部 SRAM（部分被 cache/外设/ROM 占用）。实
 
 ## 5. 已知风险：PSRAM 栈与 flash cache-off
 
-`httpd_config_t.task_caps`（IDF 5.5.4 原生字段，`httpd_main.c:531` → `xTaskCreatePinnedToCoreWithCaps`）可把 httpd 任务栈放 PSRAM。**但** `app_web` 的 `/settings`、`/crash`、`/restart` 等路由写 FATFS/SD，flash 写路径调用 `spi_flash_disable_interrupts_caches_and_other_cpu()`（`spi_flash_os_func_app.c:75`）——cache 关闭期间 PSRAM 不可访问。**因此：默认不把 httpd/控制面栈放 PSRAM；只有确认该任务不触发 flash cache-off 时才用 `task_caps`。** 本文件落地的方案是「顺序重排 + 门槛 gating」保证 HTTP80 起得来，不依赖 PSRAM 栈。
+`xTaskCreatePinnedToCoreWithCaps`（`freertos/idf_additions.h`，IDF 5.5.4）可把任务栈放 PSRAM，fallback 到 INTERNAL。**风险仅在 cache 关闭期间 PSRAM 不可访问**——即任务执行 flash 写/擦时。**必须核实该任务不会触发 `spi_flash_disable_interrupts_caches_and_other_cpu()`，才允许其栈放 PSRAM；否则保留 INTERNAL。**
 
-### 5.1 BT/MSYS 归属核实结论（map 实证，2026-12-24 build）
+### 5.0 什么才触发 flash cache-off（2026-12-29 重核）
+
+- **触发**：`nvs_set_*`/`nvs_commit`、`esp_ota_begin/write/end`、`esp_partition_write/erase`、`spi_flash_*` 直接写擦——它们内部调用 `spi_flash_disable_interrupts_caches_and_other_cpu()`（`spi_flash_os_func_app.c`）。
+- **不触发**：SD 卡写（`bsp_sd_write_*` 走 SDMMC/SPI 总线，不是 SPI flash，不禁 cache）；httpd/websocket/console 的 SD 写路径（`/settings`、`/crash/clear`、`/camera/snapshot`、`handle_set_name`、`handle_file_end`）同理不禁 cache。
+- **仓库内唯一真正触发 flash cache-off 的任务**：`ota_trial`（`app_ota.c:153`，调 `esp_ota_write`）；以及 main 任务启动时的一次 `nvs_flash_init`（`app_main.c`）。
+- 由此，httpd/控制面栈虽写 SD，**不触发 cache-off**；但仍保守保留 INTERNAL（控制面，任务栈大 10 KiB，见 §5.2）。
+
+### 5.1 任务栈 PSRAM 迁移（2026-12-29，`mem-ble`）
+
+目标：把 BLE 点的内部 free 从实测 34 KiB 提到 ≥56 KiB（BLE 门槛），且 boot complete ≥32 KiB。**静态内部 53.2 KiB 不可回收**（§6：cache_err_int IRAM 表 6.6 KiB、esp-sr sigmoid 5.9 KiB、WiFi PHY 表 4.4 KiB，全为预编译/IRAM 必需）。杠杆是任务栈 → PSRAM。
+
+已迁移（`xTaskCreatePinnedToCoreWithCaps(…, MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT)`，失败 fallback INTERNAL，保留原核心亲和性；全部确认无 flash cache-off）：
+
+| 任务 | 栈（B） | 核心 | 依据 |
+|---|---|---|---|
+| `app_avatar` | 6144 | 0 | 渲染 + LCD blit；无 flash 写 |
+| `app_sidecar` | 8192 | NO_AFF | 仅 HTTP；无 flash 写 |
+| `app_mdns` | 5120 | NO_AFF | 仅 socket；无 flash 写 |
+| `app_sensors` | 4096 | 0 | 仅 I2C；无 flash 写 |
+| `app_input` | 4096 | 0 | 仅 GPIO/RMT；无 flash 写 |
+| `app_ir` | 3072 | NO_AFF | 仅 RMT；无 flash 写 |
+| `app_time` | 4608 | NO_AFF | 仅 NTP/chime；无 flash 写 |
+| `chime` | 4096 | NO_AFF | 仅音频；无 flash 写 |
+| `reminders` | 4096 | NO_AFF | 经 audio/avatar；无 flash 写 |
+| `console` | 4096 | NO_AFF | 命令写 SD（非 flash） |
+| `app_esp_now` | 4096 | NO_AFF | 仅 WiFi 发包；无 flash 写 |
+| `ws_state` | 4096 | NO_AFF | 仅 websocket 帧；无 flash 写 |
+| `net_watch` | 4096 | NO_AFF | 仅 WiFi 事件；无 flash 写 |
+| `web_guard` | 4096 | NO_AFF | 仅 GET /health；无 flash 写 |
+| `app_head` | 4096 | NO_AFF | 编码器 + 舵机；无 flash 写 |
+
+合计迁移 **68096 B ≈ 66.5 KiB** 任务栈从内部 → PSRAM（TCB 仍内部，`pvPortMalloc`）。
+
+保留 INTERNAL（时序关键或 flash 写）：
+- `camera`（8192, core1）、`wake_word`（4096, core1）——core1 高负载时序路径，暂缓；`audio_dbg`（已 PSRAM，precedent）。
+- `ota_trial`（4096）——唯一 flash 写任务；httpd（10240）、rescue httpd（6144）——控制面保守保留；main（8192）、`app_sup`（3584）、`audio_play/rx`、`desktop_ctrl/out`、`ble_battery`。
+
+**预期**（以基线设备实测为基线推算，设备未验证，`[INFERENCE]`）：BLE 点 free ≈ 34 + 66.5 ≈ 100 KiB（>56 门槛，BLE 应启动）；boot complete ≈ 29 + 66.5 − BLE_consumption；只要 BLE controller EMI <63 KiB，boot complete ≥32 KiB。
+
+### 5.2 BT/MSYS 归属核实结论（map 实证，2026-12-24 build）
 
 当前 `sdkconfig` 为 `CONFIG_BT_NIMBLE_MEM_ALLOC_MODE_EXTERNAL=y`。`build/stackchan-pure.map` 逐行统计 `esp-idf/bt/*`（`libbt.a` + `libbtdm_app.a`）最终落位：
 
@@ -69,7 +108,7 @@ ESP32-S3 只有 512 KiB 内部 SRAM（部分被 cache/外设/ROM 占用）。实
 
 **结论：不必裁 BT 静态。** 调小 MSYS/池子只省 PSRAM，不省内部 DRAM。boot 日志里 `ble` 点内部 free 的大降量（6.2u 基线 140→79 KiB）不是 libbt 静态（只有 0.2 KiB），而是**运行期**：controller 创建的 TCB+栈（默认内部 DRAM）+ 队列 + 内部池分配。若设备实测内部 free 仍不足，裁的是**任务栈**（`/tasks` HWM）而不是 BT 静态符号。
 
-### 5.2 WiFi TX 修复：sdkconfig 选项与 IDF 补丁必须成对
+### 5.3 WiFi TX 修复：sdkconfig 选项与 IDF 补丁必须成对
 
 `CONFIG_SPIRAM_TRY_ALLOCATE_WIFI_LWIP=y`（commit `2372aeb`）与 `patches/esp_wifi-5.5.4-wifi_netif-tx.patch`（commit `0f3d112`，强制 `esp_wifi_internal_tx` 走拷贝路径）**必须成对改动，禁止单独变更**：
 
@@ -81,9 +120,9 @@ ESP32-S3 只有 512 KiB 内部 SRAM（部分被 cache/外设/ROM 占用）。实
 ## 6. 构建期守卫
 `tools/check_mem_budget.py`（host 端 python3，由 `build.sh` 在 `build` 成功后调用）：
 
-1. 读 `build/stackchan-pure.map` 的 `.dram0.data`/`.dram0.bss`/`.ext_ram.bss` 段头行（读实际地址，勿硬编码）→ **静态内部总量以段头行求和为准**（`.dram0.data + .dram0.bss`；含 `.rodata` 与预编译库静态，nm 命名行会漏，故不作为口径）。当前值 53.0 KiB。
+1. 读 `build/stackchan-pure.map` 的 `.dram0.data`/`.dram0.bss`/`.ext_ram.bss` 段头行（读实际地址，勿硬编码）→ **静态内部总量以段头行求和为准**（`.dram0.data + .dram0.bss`；含 `.rodata` 与预编译库静态，nm 命名行会漏，故不作为口径）。当前值 53.2 KiB。
 2. 该段头总和 `>56 KiB` fail；`≥52 KiB` 打 WARN（不 fail，提醒已近上限）。
-3. 同时用 `nm --print-size` 列出窗口内 B/D 符号作为参考（当前符号和 ≈42.9 KiB）。
+3. 同时用 `nm --print-size` 列出窗口内 B/D 符号作为参考（当前符号和 ≈43.0 KiB）。
 4. 窗口内 ≥4096 B 的符号，若不在 `INTERNAL_BIG_ALLOWLIST`（DMA 源缓冲白名单，默认仅 `band$0`）→ fail；白名单新增须写明理由。
 5. 打印可读表格（段、符号、大小、类型、判定）。
 

@@ -7,7 +7,9 @@
 #include <esp_log.h>
 #include <esp_system.h>
 #include <esp_timer.h>
+#include <esp_heap_caps.h>
 #include <freertos/FreeRTOS.h>
+#include <freertos/idf_additions.h>
 #include <freertos/task.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -217,9 +219,17 @@ void app_net_watch_start(void)
 {
     static bool s_started;
     if (s_started) return;
-    if (xTaskCreate(net_watch_task, "net_watch", 4096, NULL, 4, NULL) == pdPASS) {
-        s_started = true;
-    } else {
-        ESP_LOGE(TAG, "net-watch: task create failed — WiFi outages will not be healed");
+    /* Stack to PSRAM (fallback INTERNAL) so BLE's 56 KiB boot reserve holds:
+     * net_watch only watches WiFi events; no flash write. */
+    if (xTaskCreatePinnedToCoreWithCaps(net_watch_task, "net_watch", 4096, NULL, 4, NULL,
+                                        tskNO_AFFINITY,
+                                        MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) != pdPASS) {
+        if (xTaskCreatePinnedToCoreWithCaps(net_watch_task, "net_watch", 4096, NULL, 4, NULL,
+                                            tskNO_AFFINITY,
+                                            MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT) != pdPASS) {
+            ESP_LOGE(TAG, "net-watch: task create failed — WiFi outages will not be healed");
+            return;
+        }
     }
+    s_started = true;
 }

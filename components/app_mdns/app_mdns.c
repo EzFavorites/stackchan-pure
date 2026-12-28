@@ -11,6 +11,7 @@
 #include <esp_log.h>
 #include <esp_timer.h>
 #include <freertos/FreeRTOS.h>
+#include <freertos/idf_additions.h>
 #include <freertos/task.h>
 #include <lwip/sockets.h>
 #include <math.h>
@@ -755,8 +756,18 @@ esp_err_t app_mdns_init(void)
     heap_caps_register_failed_alloc_callback(alloc_failed_hook);
     ESP_LOGI(TAG, "mdns: alloc-failure hook registered");
 
-    BaseType_t ok = xTaskCreate(mdns_task, "app_mdns", 5120, NULL, 3, NULL);
-    return ok == pdPASS ? ESP_OK : ESP_ERR_NO_MEM;
+    /* Stack to PSRAM (fallback INTERNAL) so BLE's 56 KiB boot reserve holds:
+     * mdns only opens sockets; no flash write. */
+    if (xTaskCreatePinnedToCoreWithCaps(mdns_task, "app_mdns", 5120, NULL, 3, NULL,
+                                        tskNO_AFFINITY,
+                                        MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) != pdPASS) {
+        if (xTaskCreatePinnedToCoreWithCaps(mdns_task, "app_mdns", 5120, NULL, 3, NULL,
+                                            tskNO_AFFINITY,
+                                            MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT) != pdPASS) {
+            return ESP_ERR_NO_MEM;
+        }
+    }
+    return ESP_OK;
 }
 
 void app_mdns_notify_link(bool up, const char *ip)

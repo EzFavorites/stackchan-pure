@@ -8,7 +8,9 @@
 
 #include <esp_log.h>
 #include <esp_timer.h>
+#include <esp_heap_caps.h>
 #include <freertos/FreeRTOS.h>
+#include <freertos/idf_additions.h>
 #include <freertos/task.h>
 #include <string.h>
 
@@ -244,17 +246,29 @@ esp_err_t app_input_init(void)
         ESP_LOGE(TAG, "AXP2101 button: enable edge IRQs failed; power button disabled");
     }
 
-    /* WAKE/CAMERA 2选1 (owner): pinned to CPU0 (see audio_debug.c). */
-    if (xTaskCreatePinnedToCore(input_task, "app_input", 4096, NULL, 3, NULL, 0) != pdPASS) {
-        return ESP_ERR_NO_MEM;
+    /* WAKE/CAMERA 2选1 (owner): pinned to CPU0 (see audio_debug.c). Stack to
+     * PSRAM (fallback INTERNAL) so BLE's 56 KiB boot reserve holds; input/IR
+     * only read GPIO/RMT, no flash write. */
+    if (xTaskCreatePinnedToCoreWithCaps(input_task, "app_input", 4096, NULL, 3, NULL, 0,
+                                        MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) != pdPASS) {
+        if (xTaskCreatePinnedToCoreWithCaps(input_task, "app_input", 4096, NULL, 3, NULL, 0,
+                                            MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT) != pdPASS) {
+            return ESP_ERR_NO_MEM;
+        }
     }
 
     if (bsp_ir_init() != ESP_OK) {
         ESP_LOGE(TAG, "IR: RMT init failed; IR-driven behaviors disabled");
     } else {
         ESP_LOGI(TAG, "IR: RMT RX on channel7 pin GPIO21 (1 us tick, idle 10000 us, filter 50 us)");
-        if (xTaskCreate(ir_task, "app_ir", 3072, NULL, 3, NULL) != pdPASS) {
-            ESP_LOGW(TAG, "IR: task create failed; IR-driven behaviors disabled");
+        if (xTaskCreatePinnedToCoreWithCaps(ir_task, "app_ir", 3072, NULL, 3, NULL,
+                                            tskNO_AFFINITY,
+                                            MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) != pdPASS) {
+            if (xTaskCreatePinnedToCoreWithCaps(ir_task, "app_ir", 3072, NULL, 3, NULL,
+                                                tskNO_AFFINITY,
+                                                MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT) != pdPASS) {
+                ESP_LOGW(TAG, "IR: task create failed; IR-driven behaviors disabled");
+            }
         }
     }
     return ESP_OK;

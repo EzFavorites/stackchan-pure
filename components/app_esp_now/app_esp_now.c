@@ -20,7 +20,9 @@
 #include <esp_now.h>
 #include <esp_timer.h>
 #include <esp_wifi.h>
+#include <esp_heap_caps.h>
 #include <freertos/FreeRTOS.h>
+#include <freertos/idf_additions.h>
 #include <freertos/queue.h>
 #include <freertos/task.h>
 #include <math.h>
@@ -349,12 +351,20 @@ esp_err_t app_esp_now_init(void)
         esp_now_deinit();
         return ESP_FAIL;
     }
-    if (xTaskCreate(esp_now_task, "esp_now", 4096, NULL, 4, &s_task) != pdPASS) {
-        ESP_LOGW(TAG, "task create failed");
-        vQueueDelete(s_rx_queue);
-        s_rx_queue = NULL;
-        esp_now_deinit();
-        return ESP_FAIL;
+    /* Stack to PSRAM (fallback INTERNAL) so BLE's 56 KiB boot reserve holds:
+     * esp-now only sends/receives over WiFi; no flash write. */
+    if (xTaskCreatePinnedToCoreWithCaps(esp_now_task, "esp_now", 4096, NULL, 4, &s_task,
+                                        tskNO_AFFINITY,
+                                        MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) != pdPASS) {
+        if (xTaskCreatePinnedToCoreWithCaps(esp_now_task, "esp_now", 4096, NULL, 4, &s_task,
+                                            tskNO_AFFINITY,
+                                            MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT) != pdPASS) {
+            ESP_LOGW(TAG, "task create failed");
+            vQueueDelete(s_rx_queue);
+            s_rx_queue = NULL;
+            esp_now_deinit();
+            return ESP_FAIL;
+        }
     }
     s_active = true;
     ESP_LOGI(TAG, "task ready (peer=%s, tx tick %u ms, heartbeat %u ms)",

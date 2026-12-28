@@ -1,4 +1,7 @@
 #include "app_web_internal.h"
+#include <esp_heap_caps.h>
+#include <freertos/idf_additions.h>
+#include <freertos/task.h>
 
 /* Read-only state surface: health/state/sensors/tasks/events, SSE/WS streams,
  * boot mode query, head offsets query and audio metrics. */
@@ -117,10 +120,18 @@ esp_err_t h_state_ws(httpd_req_t *req)
         c->handle = req->handle;
         c->fd = httpd_req_to_sockfd(req);
         __atomic_add_fetch(&s_ws_tasks, 1, __ATOMIC_RELAXED);
-        if (xTaskCreate(ws_state_task, "ws_state", 4096, c, 5, NULL) != pdPASS) {
-            __atomic_sub_fetch(&s_ws_tasks, 1, __ATOMIC_RELAXED);
-            free(c);
-            return ESP_FAIL;
+        /* Stack to PSRAM (fallback INTERNAL) so BLE's 56 KiB boot reserve
+         * holds; ws_state only pumps websocket frames, no flash write. */
+        if (xTaskCreatePinnedToCoreWithCaps(ws_state_task, "ws_state", 4096, c, 5, NULL,
+                                            tskNO_AFFINITY,
+                                            MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) != pdPASS) {
+            if (xTaskCreatePinnedToCoreWithCaps(ws_state_task, "ws_state", 4096, c, 5, NULL,
+                                                tskNO_AFFINITY,
+                                                MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT) != pdPASS) {
+                __atomic_sub_fetch(&s_ws_tasks, 1, __ATOMIC_RELAXED);
+                free(c);
+                return ESP_FAIL;
+            }
         }
         return ESP_OK;
     }

@@ -6,7 +6,9 @@
 
 #include <esp_log.h>
 #include <esp_sntp.h>
+#include <esp_heap_caps.h>
 #include <freertos/FreeRTOS.h>
+#include <freertos/idf_additions.h>
 #include <freertos/task.h>
 #include <limits.h>
 #include <stdio.h>
@@ -446,15 +448,34 @@ esp_err_t app_time_start_chime(void)
         ESP_LOGI(CHIME_TAG, "chime: disabled in config — task exiting");
         return ESP_OK;
     }
-    BaseType_t ok = xTaskCreate(chime_task, "chime", 4096, NULL, 3, NULL);
-    return ok == pdPASS ? ESP_OK : ESP_ERR_NO_MEM;
+    /* Stack to PSRAM (fallback INTERNAL) so BLE's 56 KiB boot reserve holds:
+     * chime only plays audio; no flash write. */
+    if (xTaskCreatePinnedToCoreWithCaps(chime_task, "chime", 4096, NULL, 3, NULL,
+                                        tskNO_AFFINITY,
+                                        MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) != pdPASS) {
+        if (xTaskCreatePinnedToCoreWithCaps(chime_task, "chime", 4096, NULL, 3, NULL,
+                                            tskNO_AFFINITY,
+                                            MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT) != pdPASS) {
+            return ESP_ERR_NO_MEM;
+        }
+    }
+    return ESP_OK;
 }
 
 esp_err_t app_time_start(void)
 {
     if (s_task != NULL) return ESP_OK;
-    BaseType_t ok = xTaskCreate(time_task, "app_time", 4608, NULL, 3, &s_task);
-    if (ok != pdPASS) return ESP_ERR_NO_MEM;
+    /* Stack to PSRAM (fallback INTERNAL) so BLE's 56 KiB boot reserve holds:
+     * time only syncs NTP and plays chimes; no flash write. */
+    if (xTaskCreatePinnedToCoreWithCaps(time_task, "app_time", 4608, NULL, 3, &s_task,
+                                        tskNO_AFFINITY,
+                                        MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) != pdPASS) {
+        if (xTaskCreatePinnedToCoreWithCaps(time_task, "app_time", 4608, NULL, 3, &s_task,
+                                            tskNO_AFFINITY,
+                                            MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT) != pdPASS) {
+            return ESP_ERR_NO_MEM;
+        }
+    }
     app_time_start_chime();
     return ESP_OK;
 }
