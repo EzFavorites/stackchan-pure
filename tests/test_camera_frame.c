@@ -1,3 +1,4 @@
+#include "camera_follow.h"
 #include "camera_frame.h"
 #include "camera_pace.h"
 
@@ -279,6 +280,24 @@ static void test_pace_steady_state_15fps(void)
           "pace: mean processed interval ~67.0 ms");
 }
 
+static void test_follow_edge_hold_release(void)
+{
+    /* 07b45e2: the tracking-hold release must fire on the tracking -> off
+     * edge regardless of the servo_enabled gate deeper in app_head. The
+     * pure edge detector is the host-testable proof. */
+    bool prev = true;
+    check(camera_follow_edge(false, &prev) == CAMERA_FOLLOW_RELEASE,
+          "follow: true -> false releases the hold");
+    check(prev == false, "follow: prev records the new state (false)");
+    check(camera_follow_edge(false, &prev) == CAMERA_FOLLOW_NONE,
+          "follow: false -> false does nothing");
+    check(camera_follow_edge(true, &prev) == CAMERA_FOLLOW_RESYNC,
+          "follow: false -> true resyncs the step cadence");
+    check(prev == true, "follow: prev records the new state (true)");
+    check(camera_follow_edge(true, &prev) == CAMERA_FOLLOW_NONE,
+          "follow: true -> true does nothing");
+}
+
 int main(void)
 {
     printf("camera_frame host tests\n");
@@ -298,6 +317,7 @@ int main(void)
     test_pace_resync_no_burst();
     test_pace_wraparound();
     test_pace_steady_state_15fps();
+    test_follow_edge_hold_release();
     if (failures == 0) {
         printf("PASS: all camera_frame tests\n");
         return 0;

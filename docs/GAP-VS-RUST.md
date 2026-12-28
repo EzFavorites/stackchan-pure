@@ -767,10 +767,21 @@ provisioning commit（2026-12-24，主机端构建验证完成，待设备验证
     测试（证明直推 BE 帧与旧路径网线像素一致）。
 - 构建：`./build.sh build` 通过，0 新增警告；主机测试全绿
   （camera_frame 含新恒等测试）。
-- 待设备：重烧后核对 `[hw]camera f32` interval≈50 ms（20 FPS）、
+- 待设备：重烧后核对 `[hw]camera f32` interval≈67 ms（15 FPS 消费节流，skip>0）、
   fetch 均/最大 <100 ms 且 `DQBUF wait` / `fetch fail` 零；`[hw]display
   blit[be] dma` 均值 ~2 ms、`to=0`（无 `draw_bitmap tx timeout`）；
   camera_mode 开→首帧 / 关→表情回绘 ≤200 ms；`mem` 内部不变。
+- 已知（benign，b4f3df4 设备验收）：相机 ON 250 s 段偶发
+  `E:RX:153600-3840`（~0.14% 帧；idle 0 次）：`esp_cam_ctlr_dvp_cam.c:786`
+  在 VSYNC 帧尾按 `fb_size_in_bytes != received_size` 校验，收到 0 个半块时
+  SYNC_END 末尾仍无条件 memcpy 1 个 `dma_buffer_hsize`（3840 B）→ 3840 ≠
+  153600 → 打日志、`received_size = 0`，在 SYNC_END 末尾 `dvp_start_capturing()`
+  重置 GDMA 重臂下一帧；不调用 `on_trans_finished`，坏帧不进 V4L2 队列 →
+  消费者看不到短帧（f32 fails=0、无 short frame 日志），丢 1 帧对
+  preview/tracker/capture 无实质影响（15 FPS 节流下 skip 本身也会吸收）。
+  非 15 FPS 节流/WiFi 改动所致（DVP 路径未改）；计数 0/3/7 在 5000 帧/窗口
+  上是 Poisson 噪声；无 `D-ISR OVF`/`VS-ISR OVF` 日志说明事件队列未溢出，
+  无需 3→8 或改 managed_components。
 
 ### 6.2y 显示 dirty-band blit（逐 band 脏区追踪 + 按 span 推送）（2026-12-25，主机端验证完成，待设备验证）
 

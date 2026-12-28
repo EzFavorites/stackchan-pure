@@ -27,6 +27,7 @@
 #include "app_health.h"
 #include "bsp_cores3.h"
 #include "bsp_sd.h"
+#include "camera_follow.h"
 #include "camera_frame.h"
 #include "camera_pace.h"
 #include "tracker_cascade.h"
@@ -253,12 +254,17 @@ static void camera_task(void *arg)
          * previous iteration released it at the bottom of the loop), so the
          * bookkeeping below needs no bsp_camera_release(). */
         bool tracking = follow && woken;
-        if (tracking && !s_follow_prev) {
+        /* Edge detection lives in camera_follow_edge() (host-tested): the
+         * release side effects below are gated on its action, so the idle
+         * poll still releases the hold even with servo_enabled=false (the
+         * servo gating is deeper, in app_head). */
+        camera_follow_action_t fa = camera_follow_edge(tracking, &s_follow_prev);
+        if (fa == CAMERA_FOLLOW_RESYNC) {
             /* Tracking just re-enabled: restart the tracker cadence so the
              * first step doesn't see a giant dt from the disabled gap. */
             s_last_step_ms = now_ms_cam();
         }
-        if (!tracking && s_follow_prev) {
+        if (fa == CAMERA_FOLLOW_RELEASE) {
             /* Tracking just stopped (follow disabled or bot asleep):
              * release the tracking hold so the head returns to idle, forget
              * the latch + engagement hysteresis and publish a neutral
@@ -274,7 +280,6 @@ static void camera_task(void *arg)
             memset(&p, 0, sizeof(p));
             app_avatar_set_perception(&p);
         }
-        s_follow_prev = tracking;
         bool want = (app_avatar_camera_mode() && app_avatar_lcd_enabled())
                  || tracking
                  || s_capture_pending;

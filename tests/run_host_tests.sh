@@ -78,6 +78,7 @@ echo "== camera_frame =="
     "$TESTS_DIR/test_camera_frame.c" \
     "$FIRMWARE_DIR/components/app_camera/camera_frame.c" \
     "$FIRMWARE_DIR/components/app_camera/camera_pace.c" \
+    "$FIRMWARE_DIR/components/app_camera/camera_follow.c" \
     -o "$OUT_DIR/test_camera_frame"
 "$OUT_DIR/test_camera_frame"
 
