@@ -20,7 +20,12 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 PY="$ROOT/tools/serial_guard.py"
 SH="$ROOT/tools/device.sh"
 TMP="$(mktemp -d "${TMPDIR:-/tmp}/sc_device_ops.XXXXXX")"
-trap 'if [ "${srmodels_in_tmp:-0}" -eq 1 ] && [ -f "$TMP/srmodels.saved.bin" ] &&
+trap 'if [ -n "${SRV_PID:-}" ]; then kill "$SRV_PID" 2>/dev/null || true; wait "$SRV_PID" 2>/dev/null || true; fi
+      if [ "${merged_in_tmp:-0}" -eq 1 ] && [ -f "$TMP/merged.saved.bin" ] &&
+         [ ! -e "$ROOT/build/merged.bin" ]; then
+          mv "$TMP/merged.saved.bin" "$ROOT/build/merged.bin"
+      fi
+      if [ "${srmodels_in_tmp:-0}" -eq 1 ] && [ -f "$TMP/srmodels.saved.bin" ] &&
          [ ! -e "$ROOT/build/srmodels/srmodels.bin" ]; then
           mkdir -p "$ROOT/build/srmodels"
           mv "$TMP/srmodels.saved.bin" "$ROOT/build/srmodels/srmodels.bin"
@@ -161,6 +166,14 @@ srmodels_in_tmp=0
 if [ -f "$ROOT/build/srmodels/srmodels.bin" ]; then
     mv "$ROOT/build/srmodels/srmodels.bin" "$TMP/srmodels.saved.bin"
     srmodels_in_tmp=1
+fi
+# A stale build/merged.bin from the old merged-flash era must not make the
+# "flash creates no merged.bin" assertion fail; move it aside too (restored
+# by the EXIT trap).
+merged_in_tmp=0
+if [ -f "$ROOT/build/merged.bin" ]; then
+    mv "$ROOT/build/merged.bin" "$TMP/merged.saved.bin"
+    merged_in_tmp=1
 fi
 
 # Success: 4 partitions, one write-bin call each, no merged.bin anywhere.
