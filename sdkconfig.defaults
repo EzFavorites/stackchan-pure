@@ -54,6 +54,12 @@ CONFIG_HTTPD_MAX_REQ_HDR_LEN=1024
 CONFIG_HTTPD_MAX_URI_LEN=256
 
 # Application defaults (override in sdkconfig.defaults.local)
+# OTA: dev/test Ed25519 public key (64 hex). The matching private key lives
+# OUTSIDE the repo at ~/.config/stackchan/ota.key (never commit it). Signing
+# tool: tools/ota_image.py (see docs/http.md "Firmware update").
+# Replace with the production public key before a release build and
+# re-derive sdkconfig (rm sdkconfig && ./build.sh build).
+CONFIG_APP_OTA_PUBLIC_KEY="d6b3218dc21364bced8bd1a76e75586d1903cd1cd7fb6ae384d19d6e552dce64"
 CONFIG_APP_WIFI_SSID=""
 CONFIG_APP_WIFI_PASSWORD=""
 CONFIG_APP_WEB_TOKEN=""

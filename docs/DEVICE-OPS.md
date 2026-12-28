@@ -126,9 +126,36 @@ curl -s -X POST http://$DEVICE_IP/behavior \
 `servo_enabled` / `camera_follow_enabled` 立即生效（`reboot_required:false`）；
 其余行为开关需重启生效（`reboot_required:true`）。
 
-## 7. 自测
+## 7. OTA 升级（真机测试流程）
+
+工具：`tools/ota_image.py`（Python3 + 本机 openssl CLI，Ed25519）。详细签名/验签说明见
+`docs/http.md` 的 "Firmware update / Signing a firmware image"。
+
+密钥约定：
+
+- 私钥：`~/.config/stackchan/ota.key`（0600，不进仓库）
+- 公钥：`CONFIG_APP_OTA_PUBLIC_KEY`（`sdkconfig.defaults`，64 hex）。当前是
+  **dev/test key**（注释已标注）；发布前替换生产公钥并
+  `rm -f sdkconfig && ./build.sh build` 重新派生。
+
+测试步骤要点：
+
+1. 构建：`./build.sh build`（确认 `build/config/sdkconfig.h` 里
+   `CONFIG_APP_OTA_PUBLIC_KEY` 非空，否则设备 503）。
+2. 签名当前镜像：`python3 tools/ota_image.py sign ~/.config/stackchan/ota.key build/stackchan_c.bin /tmp/ota-test.scfw`
+   （payload 是当前工程产物；工程改名后为 `build/stackchan-pure.bin`）。
+3. 推送：`curl -X POST -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/octet-stream' --data-binary @/tmp/ota-test.scfw http://$DEVICE_IP/firmware/update` →
+   200，设备 ~200 ms 后重启进 trial；`GET /health` 的 `ota_slot`/`ota_image` 应显示 trial 槽位，
+   60 s 窗口无 panic 后变 `confirmed`。
+4. 负例：坏签名 → 403（`APP_OTA_BAD_SIGNATURE`）；坏 magic/长度 → 400（`APP_OTA_BAD_IMAGE`）；
+   body > 12 + 4MiB + 64 → 413；OTA 未开启的 build → 503。
+5. 回滚验证：新镜像在 60 s 内 panic 的话，下次启动回退旧槽（`ota_image=confirmed` 且槽位不变）。
+
+`GET /health` 的 `ota_image` / `ota_slot` 字段：`confirmed` / `trial` / `unknown`，槽位 `0` 或 `1`。
+
+## 8. 自测
 
 ```bash
-./tests/run_host_tests.sh      # 含 test_device_ops：bash -n、guard 拒绝、preflight 非零
+./tests/run_host_tests.sh      # 含 test_device_ops：bash -n、guard 拒绝、preflight 非零；含 test_ota_image（需 openssl Ed25519，缺则跳过）
 bash -n tools/device.sh
 ```

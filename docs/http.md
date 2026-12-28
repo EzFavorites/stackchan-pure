@@ -557,12 +557,18 @@ just config validate STACKCHAN.RON                        # exits non-zero on a 
 
 ### `POST /firmware/update`
 
-The body is a signed SCFW image (layout in
-[`stackchan-net::ota`](https://github.com/andymai/stackchan-kai/blob/main/crates/stackchan-net/src/ota.rs)) with at
-most 4 MiB of payload. The device checks the Ed25519 signature against
-the public key baked in at build time (`STACKCHAN_OTA_PUBLIC_KEY`),
-writes the payload to the OTA slot it isn't running, points `otadata`
-at that slot, answers `200`, and reboots about 200 ms later.
+The body is a signed SCFW image with at most 4 MiB of payload:
+
+```
+magic "SCFW" (4) | version u32 BE (4) | payload_len u32 BE (4)
+payload[payload_len] | Ed25519 signature (64, over the payload only)
+```
+
+The device checks the signature against the Ed25519 public key baked
+in at build time (`CONFIG_APP_OTA_PUBLIC_KEY` in `sdkconfig.defaults`,
+64 hex chars; empty compiles OTA out and the route answers 503),
+writes the payload to the OTA slot it isn't running, arms it as a
+trial boot, answers `200`, and reboots about 200 ms later.
 
 | Code | Meaning |
 |------|---------|
@@ -571,19 +577,49 @@ at that slot, answers `200`, and reboots about 200 ms later.
 | 401  | Missing or wrong bearer token, or no `auth.token` configured |
 | 403  | Signature doesn't match the device's public key |
 | 409  | Another update is already in flight |
-| 413  | Body larger than the 4 MiB payload cap plus framing |
+| 413  | Body larger than 12 B framing + 4 MiB payload + 64 B signature |
 | 500  | Flash write failed |
-| 503  | Built without `STACKCHAN_OTA_PUBLIC_KEY` |
+| 503  | Built with an empty `CONFIG_APP_OTA_PUBLIC_KEY` |
 
-Signing happens on the host with `sc-ota`, wrapped by just recipes:
+### Signing a firmware image
 
+Signing happens on the host with `tools/ota_image.py` (Python 3 stdlib
++ the `openssl` CLI with Ed25519). The payload is the built application
+image — `build/stackchan_c.bin` in this tree (the project/product is
+being renamed, so after that lands the same artifact is
+`build/stackchan-pure.bin`; pass whatever `./build.sh build` produced).
+The private key never enters the repo.
+
+```sh
+# One-time: dev keypair. Private key stays at ~/.config/stackchan/ota.key (0600).
+python3 tools/ota_image.py keygen ~/.config/stackchan/ota.key
+
+# 64-hex public key -> set in sdkconfig.defaults:
+python3 tools/ota_image.py pubkey ~/.config/stackchan/ota.key
+#   CONFIG_APP_OTA_PUBLIC_KEY="<hex>"   (then: rm sdkconfig && ./build.sh build)
+
+# Sign the current app image and self-verify it end to end:
+python3 tools/ota_image.py sign ~/.config/stackchan/ota.key build/stackchan_c.bin ota.scfw
+python3 tools/ota_image.py verify <pubkey_hex> ota.scfw
 ```
-mkdir -p ~/.config/stackchan
-just ota keygen ~/.config/stackchan/ota.key               # once; keep the key private
-export STACKCHAN_OTA_PUBLIC_KEY=$(just ota pubkey ~/.config/stackchan/ota.key)
-just fmr                                                  # first OTA-capable firmware goes on over USB
-just ota-image ~/.config/stackchan/ota.key                # release build -> target/ota/stackchan-firmware.scfw
-STACKCHAN_TOKEN=s3cret just ota-push stackchan.local
+
+`sign` self-verifies the exact bytes it writes (openssl raw-Ed25519
+check over the payload), and `tests/test_ota_image.sh` (wired into
+`tests/run_host_tests.sh`, skipped when openssl/Ed25519 is unavailable)
+cross-checks the signer against `sc_ed25519_verify`, the same TweetNaCl
+verifier the firmware runs, plus two negatives (tampered signature,
+wrong key).
+
+`sdkconfig.defaults` currently carries a **dev/test key** (marked in a
+comment); replace it with the production public key before a release
+build and re-derive `sdkconfig`.
+
+Pushing to a device (token route, always-auth):
+
+```sh
+curl -fsS -X POST -H "Authorization: Bearer $STACKCHAN_TOKEN" \
+     -H 'Content-Type: application/octet-stream' \
+     --data-binary @ota.scfw http://stackchan.local/firmware/update
 ```
 
 After the reboot the new image runs as a trial. If it panics within
@@ -595,8 +631,8 @@ running slot as `ota_slot` (`0` or `1`) and the trial state as
 panics isn't rolled back; reflash over USB.
 
 A device only accepts images signed by the key its running firmware
-was built with, so keep `STACKCHAN_OTA_PUBLIC_KEY` exported for every
-build. `just ota-image` refuses to run when it doesn't match the key.
+was built with, so the firmware you push must have been built with
+the public key matching the one you sign with.
 
 ## Status codes
 
