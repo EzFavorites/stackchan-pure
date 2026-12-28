@@ -350,6 +350,59 @@ static void test_disabled_fail_safe_rail_down(void)
     CHECK(s_actual_valid == false);
 }
 
+/* Regression (TestDevice B4): re-enable when the head rests OUTSIDE the
+ * commanded pose range (natural sag, e.g. tilt 56.6° > TILT_LIMIT_DEG=30).
+ * The anchor must write the raw goal back verbatim (no clamp) so torque-on
+ * holds the servo in place — the app_head task then keeps the planner
+ * anchored to the real pose with no command, producing zero motion. */
+static void test_re_enable_out_of_range_anchor_no_dash(void)
+{
+    head_fakes_reset();
+    test_task_reset_capture();
+    s_enabled = false;
+    head_fakes.initialized = false;
+    head_fakes.power_set = true;
+    head_fakes.rail_enabled = true;
+    head_fakes.rail_settled = true;
+    /* Out-of-range natural rest: tilt 56.6° (raw ~872), pan 1.6° (raw ~530). */
+    head_fakes.read_pan = 1.6f;
+    head_fakes.read_tilt = 56.6f;
+
+    CHECK(app_head_init() == ESP_OK);
+    CHECK(head_fakes.initialized == true);
+    test_advance_ms(1000);
+    CHECK(test_task_run_once() == 1);
+    CHECK(s_actual_valid == true);
+
+    app_head_set_enabled(true);
+    CHECK(s_mutex_held == 0);
+    /* Tick 1: recovery anchor runs; the goal is the verbatim read pose (no
+     * clamp) so torque-on does not dash. The planner is re-anchored from the
+     * read actual on the sync path, not from a clamped goal. */
+    CHECK(test_task_run_once() == 1);
+    CHECK(head_fakes.anchor_calls == 1);
+    CHECK(head_fakes.torque_on == true);
+    CHECK(head_fakes.pose_calls == 0);
+    CHECK(head_fakes.last_moving_speed == 0);
+    CHECK(fabsf(s_pan.pos - 1.6f) < 0.01f);
+    CHECK(fabsf(s_tilt.pos - 56.6f) < 0.01f);
+
+    /* No command yet: the planner holds the real pose, no motion, no writes.
+     * The 1 Hz disabled poll is no longer active (bus is live), so the
+     * encoder read at the sync path pins the planner to the real pose.
+     * s_goal_tilt is the COMMANDED goal and clamps to the safe range (30°)
+     * by contract; the motion path uses the planner state (s_tilt.pos) which
+     * stays at the actual out-of-range pose — no dash. */
+    test_advance_ms(40);
+    CHECK(test_task_run_once() == 1);
+    CHECK(head_fakes.pose_calls == 0);
+    CHECK(fabsf(s_pan.pos - 1.6f) < 0.01f);
+    CHECK(fabsf(s_tilt.pos - 56.6f) < 0.01f);
+    CHECK(fabsf(s_goal_pan - 1.6f) < 0.01f);
+    CHECK(fabsf(s_goal_tilt - 30.0f) < 0.01f);   /* commanded goal clamped */
+    CHECK(s_commanded == false);
+}
+
 /* Runtime disable (enabled -> disabled): the head must drop torque once,
  * keep the rail up, and keep polling the encoder — but never write a pose
  * while disabled, even when the bus was already live. */
@@ -501,6 +554,7 @@ int main(void)
     test_disabled_read_only_keeps_rail();
     test_disabled_re_enable_anchors_no_dash();
     test_disabled_fail_safe_rail_down();
+    test_re_enable_out_of_range_anchor_no_dash();
     test_runtime_disable_keeps_reads_no_writes();
     test_torque_anchor_path();
     test_boot_hold_no_motion_before_command();

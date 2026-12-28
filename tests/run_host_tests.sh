@@ -174,6 +174,13 @@ echo "== head_planner (jerk-limited S-curve) =="
     -lm -o "$OUT_DIR/test_head_planner"
 "$OUT_DIR/test_head_planner"
 
+echo "== servo anchor goal (no-clamp, out-of-range) =="
+"$CC" -std=c11 -O2 -Wall -Wextra \
+    -I"$FIRMWARE_DIR/components/bsp_cores3/include" \
+    "$TESTS_DIR/test_servo_anchor.c" \
+    -o "$OUT_DIR/test_servo_anchor"
+"$OUT_DIR/test_servo_anchor"
+
 echo "== head rail recovery predicate =="
 "$CC" -std=c11 -O2 -Wall -Wextra \
     -I"$FIRMWARE_DIR/components/app_head/include" \

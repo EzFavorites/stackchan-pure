@@ -1,4 +1,5 @@
 #include "bsp_cores3.h"
+#include "servo_anchor.h"
 #include "hw_trace.h"
 
 #include <esp_log.h>
@@ -188,6 +189,12 @@ static uint16_t be16(const uint8_t *b)
     return (uint16_t)(((uint16_t)b[0] << 8) | b[1]);
 }
 
+/* Read both encoders' SCSCL_PRESENT_POSITION_L raw (0..1023) under s_lock,
+ * returning the raw values plus their degree conversions. Defined below;
+ * the anchor (above) needs it before any pose write. */
+static esp_err_t read_present_position_raw(uint16_t *yaw_raw, uint16_t *pitch_raw,
+                                           float *pan_deg, float *tilt_deg);
+
 esp_err_t bsp_servo_set_torque(bool enabled)
 {
     if (s_lock == NULL) {
@@ -217,15 +224,21 @@ bool bsp_servo_is_initialized(void)
 {
     return s_lock != NULL;
 }
-/* Forward decl: anchor_at_boot writes the goal via the timed pose path. */
-esp_err_t bsp_servo_set_pose_timed(float pan_deg, float tilt_deg,
-                                   uint16_t move_time_ms, uint16_t moving_speed);
-
-/* Read the live encoder, write it back as the goal while torque is off,
- * then enable torque. The goal write is accepted on the wire but produces
- * no motion because the servo is de-energised; torque-on then holds the
- * servo at the position it already occupies. This is the boot anchor and
- * also the wake / re-enable re-anchor (same sequencing, no dash). */
+/* Read the live encoder (raw + degrees), write the RAW position back as the
+ * goal while torque is off, then enable torque. The goal write is accepted
+ * on the wire but produces no motion because the servo is de-energised;
+ * torque-on then holds the servo exactly where it already is.
+ *
+ * The goal is the verbatim SCSCL_PRESENT_POSITION_L raw (0..1023), NOT the
+ * degree pose — the commanded-pose clamp (PAN_LIMIT_DEG / TILT_LIMIT_DEG)
+ * is deliberately bypassed. A naturally sagged head can rest outside the
+ * command range (e.g. tilt 56.6° = raw 872 while TILT_LIMIT_DEG=30);
+ * clamping the goal would make torque-on dash the servo back into range —
+ * the exact "anchor dashes" regression. read==write bit-for-bit means
+ * torque-on holds the servo in place (zero motion).
+ *
+ * This is the boot anchor and also the wake / re-enable re-anchor (same
+ * sequencing, no dash). */
 esp_err_t bsp_servo_anchor_at_boot(void)
 {
     if (s_lock == NULL) {
@@ -233,19 +246,25 @@ esp_err_t bsp_servo_anchor_at_boot(void)
         return ESP_ERR_INVALID_STATE;
     }
     float pan = 0.0f, tilt = 0.0f;
-    esp_err_t re = bsp_servo_read_pose(&pan, &tilt);
+    uint16_t yaw_raw = 0, pitch_raw = 0;
+    esp_err_t re = read_present_position_raw(&yaw_raw, &pitch_raw, &pan, &tilt);
     if (re != ESP_OK) {
         HW_LOGW("servo", "anchor_at_boot: read pose failed: %s",
                 esp_err_to_name(re));
         return re;
     }
-    HW_LOGI("servo", "anchor_at_boot: torque off, encoders pan=%.1f tilt=%.1f",
-            pan, tilt);
-    esp_err_t we = bsp_servo_set_pose_timed(pan, tilt, SCS_MOVE_TIME_MS, 0);
-    if (we != ESP_OK) {
-        HW_LOGW("servo", "anchor_at_boot: goal write failed: %s",
-                esp_err_to_name(we));
-        return we;
+    uint16_t goal_yaw = 0, goal_pitch = 0;
+    servo_anchor_goal_from_raw(yaw_raw, pitch_raw, &goal_yaw, &goal_pitch);
+    HW_LOGI("servo", "anchor_at_boot: torque off, encoders pan=%.1f tilt=%.1f (raw=%u/%u -> goal=%u/%u)",
+            pan, tilt, yaw_raw, pitch_raw, goal_yaw, goal_pitch);
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    esp_err_t e1 = scs_write_pos(BSP_SERVO_YAW_ID, goal_yaw, SCS_MOVE_TIME_MS, 0);
+    esp_err_t e2 = scs_write_pos(BSP_SERVO_PITCH_ID, goal_pitch, SCS_MOVE_TIME_MS, 0);
+    xSemaphoreGive(s_lock);
+    if (e1 != ESP_OK || e2 != ESP_OK) {
+        HW_LOGW("servo", "anchor_at_boot: goal write failed: %s/%s",
+                esp_err_to_name(e1), esp_err_to_name(e2));
+        return ESP_FAIL;
     }
     esp_err_t te = bsp_servo_set_torque(true);
     if (te != ESP_OK) {
@@ -296,7 +315,10 @@ esp_err_t bsp_servo_init(void)
     return ESP_OK;
 }
 
-esp_err_t bsp_servo_read_pose(float *pan_deg, float *tilt_deg)
+/* Read both encoders' SCSCL_PRESENT_POSITION_L raw (0..1023) under s_lock.
+ * Returns the raw values plus their degree conversions. */
+static esp_err_t read_present_position_raw(uint16_t *yaw_raw, uint16_t *pitch_raw,
+                                           float *pan_deg, float *tilt_deg)
 {
     if (s_lock == NULL) {
         return ESP_ERR_INVALID_STATE;
@@ -320,14 +342,26 @@ esp_err_t bsp_servo_read_pose(float *pan_deg, float *tilt_deg)
     }
     uint16_t yraw = be16(ybuf);
     uint16_t praw = be16(pbuf);
+    if (yaw_raw != NULL) *yaw_raw = yraw;
+    if (pitch_raw != NULL) *pitch_raw = praw;
     if (pan_deg != NULL) *pan_deg = raw_to_angle(yraw, pan_trim);
     if (tilt_deg != NULL) *tilt_deg = raw_to_angle(praw, tilt_trim);
+    return ESP_OK;
+}
+
+esp_err_t bsp_servo_read_pose(float *pan_deg, float *tilt_deg)
+{
+    float pan = 0.0f, tilt = 0.0f;
+    uint16_t yraw = 0, praw = 0;
+    esp_err_t err = read_present_position_raw(&yraw, &praw, &pan, &tilt);
+    if (err != ESP_OK) return err;
+    if (pan_deg != NULL) *pan_deg = pan;
+    if (tilt_deg != NULL) *tilt_deg = tilt;
     /* Rate-limited (1 Hz) so a 50 Hz head loop does not flood the log. */
     if ((now_ms() - s_last_pose_log_ms) >= 1000u) {
         s_last_pose_log_ms = now_ms();
         HW_LOGI("servo", "read_pose: raw=%u/%u -> pan=%.1f tilt=%.1f", yraw, praw,
-                pan_deg != NULL ? *pan_deg : 0.0f,
-                tilt_deg != NULL ? *tilt_deg : 0.0f);
+                pan, tilt);
     }
     return ESP_OK;
 }
