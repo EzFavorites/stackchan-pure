@@ -267,19 +267,22 @@ void app_main(void)
         } else {
             bsp_servo_set_trims(hcfg->pan_trim_deg, hcfg->tilt_trim_deg);
             /* Master servo switch must be known before app_head_init():
-             * when off, init skips bsp_servo_init() entirely (no UART
-             * driver, no torque/pose frames on the wire). */
+             * when off, init still brings the bus up read-only (torque
+             * off) so the live encoder pose stays readable; when on it
+             * also re-anchors and restores torque. */
             app_head_set_enabled(hcfg->servo_enabled);
-            /* Decide the servo power rail from the persisted switch,
-             * AFTER settings but BEFORE app_head_init(). When disabled
-             * the rail stays/ is cut so the servos cannot hold or hum;
-             * when enabled it is raised and settles before the bus is
+            /* Raise the servo power rail from the persisted switch, AFTER
+             * settings but BEFORE app_head_init(). The rail stays powered
+             * even when disabled so app_head_init() can bring the bus up
+             * read-only and the live encoder pose stays readable (the
+             * owner's disabled semantics: no control / no torque, position
+             * readable). When enabled it settles before the bus is
              * initialised. bsp_py32_init() already left it off. */
-            esp_err_t perr = bsp_py32_set_servo_power(hcfg->servo_enabled);
-            if (perr != ESP_OK && !hcfg->servo_enabled) {
-                /* Best-effort: an off-rail write failure must not stop
-                 * boot, but log it for the device audit. */
-                ESP_LOGW(TAG, "servo power off failed: %s", esp_err_to_name(perr));
+            esp_err_t perr = bsp_py32_set_servo_power(true);
+            if (perr != ESP_OK) {
+                /* Best-effort: a rail-raise failure must not stop boot,
+                 * but log it for the device audit. */
+                ESP_LOGW(TAG, "servo power on failed: %s", esp_err_to_name(perr));
             }
         }
         if (hcfg != NULL) free(hcfg);

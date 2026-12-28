@@ -38,8 +38,10 @@ void app_head_get_offsets(float *yaw_offset_deg, float *tilt_offset_deg);
 /// Current commanded pose (pre-offset, clamped to the core safe range).
 void app_head_get_target(float *pan_deg, float *tilt_deg);
 
-/// Last measured encoder pose from the 1 Hz supervision poll (valid=false
-/// until the first successful feedback read).
+/// Last measured encoder pose from the 1 Hz poll (valid=false until the
+/// first successful feedback read). Polls run while the master switch is
+/// on and while it is off (read-only), so a disabled head still reports its
+/// real pose; valid stays false only while the bus is down.
 void app_head_get_actual(bool *valid, float *pan_deg, float *tilt_deg);
 
 /// Auto torque release after this many ms idle (0 = keep torque on).
@@ -54,10 +56,11 @@ void app_head_reset(void);
 /// Enable/disable holding torque explicitly (also clears the auto-release latch).
 esp_err_t app_head_set_torque(bool enabled);
 
-/// Master servo switch. When disabled the head task never touches the bus:
-/// if the switch is off at boot the servo UART is not even initialised, and
-/// any commanded pose is ignored (the head stays limp and silent). Enabling
-/// lazily initialises the bus, restores torque and re-anchors from feedback.
+/// Master servo switch. When disabled the head task never writes to the bus:
+/// torque stays off, every commanded pose is ignored and the head cannot move,
+/// but the servo rail stays powered and the bus stays initialised so the live
+/// encoder pose stays readable — the task polls it at 1 Hz read-only. Enabling
+/// restores torque by re-anchoring from that feedback before any motion.
 void app_head_set_enabled(bool enabled);
 bool app_head_enabled(void);
 

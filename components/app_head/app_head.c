@@ -55,6 +55,11 @@ static const char *TAG = "app/head";
 #define SAG_HOLD_MS 3000u
 #define LOW_VOLTAGE_DV 46           /* pause head motion below 4.6 V */
 
+/* Encoder refresh cadence while the master switch is off: the head task is
+ * read-only in that state, so a 1 Hz PRESENT_POSITION_L read keeps the
+ * reported actual pose current without any control frames on the bus. */
+#define DISABLED_POLL_PERIOD_MS 1000u
+
 static head_axis_t s_pan;
 static head_axis_t s_tilt;
 
@@ -85,15 +90,15 @@ static uint32_t s_auto_release_ms;
 static bool s_torque_off;
 static bool s_sleep_torque_dropped;
 /* Master servo switch (persisted as behavior.servo_enabled). When false the
- * task never touches the servo bus: torque is dropped once, commands are
- * ignored, and if it was false at boot bsp_servo_init() was never called
- * (no UART driver, no frames on the wire). */
+ * head is disabled: control commands (motion targets) are ignored, torque
+ * stays OFF, but the servo rail stays powered and the bus stays
+ * initialised so the live encoder pose remains readable at 1 Hz. */
 static bool s_enabled = true;
 static bool s_disabled_torque_dropped;
-/* True once the servo power rail has been cut (master switch off at boot
- * or toggled off at runtime). Guards the single physical shutdown. The
- * BSP drives the rail LOW at init, so the boot truth is rail OFF; the
- * caller (app_main) raises it only after settings confirmed enabled. */
+/* True once the servo power rail is physically OFF (raised elsewhere).
+ * BSP drives the rail LOW at init; app_main raises it after settings are
+ * confirmed, whether the switch is on or off. When the switch is disabled
+ * the rail stays up so PRESENT_POSITION_L reads keep working. */
 static bool s_rail_off = true;
 static uint32_t s_last_cmd_ms;
 static float s_last_goal_pan;
@@ -126,6 +131,8 @@ static bool s_commanded;
 
 /* 1 Hz rate limiter for the [hw]head pose trace (the loop runs at 50 Hz). */
 static uint32_t s_last_pose_log_ms;
+/* Last disabled-state encoder refresh (ms); drives DISABLED_POLL_PERIOD_MS. */
+static uint32_t s_last_disabled_poll_ms;
 
 static uint32_t now_ms(void)
 {
@@ -149,12 +156,27 @@ static void head_task(void *arg)
 
         xSemaphoreTake(s_lock, portMAX_DELAY);
 
-        /* ---- master servo switch off: drop torque (if bus up), then
-         * cut the servo power rail so the servos cannot hold/hum ---- */
+        /* ---- master servo switch off: read-only state. Drop torque once
+         * (if the bus is up), keep the rail powered and the bus initialised
+         * so the live encoder pose stays readable; never write a goal. ---- */
         if (!s_enabled) {
             s_hold_active = false;
             s_dance_active = false;
             s_track_active = false;
+            /* Lazy bus init: the rail is raised at boot even when the
+             * switch is off, so bring the UART driver up so read_pose can
+             * reach PRESENT_POSITION_L. bsp_servo_init() does not enable
+             * torque, so this stays read-only. */
+            if (!bsp_servo_is_initialized() && !s_rail_off) {
+                esp_err_t ie = bsp_servo_init();
+                if (ie != ESP_OK) {
+                    ESP_LOGW(TAG, "head: disabled servo init failed: %s (retry next tick)",
+                             esp_err_to_name(ie));
+                    xSemaphoreGive(s_lock);
+                    continue;
+                }
+                ESP_LOGI(TAG, "head: servo switch off — bus init (read-only)");
+            }
             if (bsp_servo_is_initialized() && !s_disabled_torque_dropped) {
                 esp_err_t te = bsp_servo_set_torque(false);
                 if (te == ESP_OK) {
@@ -170,26 +192,30 @@ static void head_task(void *arg)
                              esp_err_to_name(te));
                 }
             }
-            /* Cut the rail once. Idempotent; if the bus was never up
-             * (off at boot) this is the only physical shutdown. Do NOT
-             * hold s_lock across the 200 ms rail settle: camera/http/
-             * avatar callers of app_head_* must not be blocked that long.
-             * If the switch flipped back on while the rail dropped, the
-             * enabled branch re-raises next tick. */
-            if (!s_rail_off) {
-                xSemaphoreGive(s_lock);
-                esp_err_t pe = bsp_py32_set_servo_power(false);
-                xSemaphoreTake(s_lock, portMAX_DELAY);
-                if (s_enabled) {
-                    xSemaphoreGive(s_lock);
-                    continue;
-                }
-                if (pe == ESP_OK || pe == ESP_ERR_INVALID_STATE) {
-                    s_rail_off = true;
-                    ESP_LOGI(TAG, "head: servo switch off — power rail cut");
-                } else {
-                    ESP_LOGW(TAG, "head: servo power off failed: %s (retry next tick)",
-                             esp_err_to_name(pe));
+            /* Fail-safe: if the rail never came up (settings unreadable or
+             * a raise failure) the bus stays down and read_pose returns
+             * INVALID_STATE — no control frames, no reads, no motion. */
+            if (!s_rail_off && bsp_servo_is_initialized()) {
+                if ((int32_t)(now - s_last_disabled_poll_ms) >=
+                    (int32_t)DISABLED_POLL_PERIOD_MS) {
+                    s_last_disabled_poll_ms = now;
+                    float ap = 0.0f, at = 0.0f;
+                    esp_err_t re = bsp_servo_read_pose(&ap, &at);
+                    if (re == ESP_OK) {
+                        s_actual_pan = ap;
+                        s_actual_tilt = at;
+                        s_actual_valid = true;
+                        /* Anchor the goal to the real pose so re-enable
+                         * cannot dash to a stale goal. */
+                        s_goal_pan = ap;
+                        s_goal_tilt = at;
+                        s_last_goal_pan = ap;
+                        s_last_goal_tilt = at;
+                        ESP_LOGI(TAG, "head: disabled actual=(%.1f, %.1f)", ap, at);
+                    } else {
+                        ESP_LOGW(TAG, "head: disabled encoder read failed: %s (retry next period)",
+                                 esp_err_to_name(re));
+                    }
                 }
             }
             xSemaphoreGive(s_lock);
@@ -595,10 +621,6 @@ static void head_task(void *arg)
 esp_err_t app_head_init(void)
 {
     if (s_task != NULL) return ESP_OK;
-    /* Master switch off at boot: do NOT initialise the servo UART and do
-     * not send torque/pose frames. The task still starts so the health
-     * channel keeps beating; it lazily initialises the bus if the switch
-     * is turned back on at runtime. */
     if (s_enabled) {
         /* Boot enabled: the caller (app_main) must have raised the rail
          * and settled before app_head_init(). Adopt the BSP's live rail
@@ -630,15 +652,25 @@ esp_err_t app_head_init(void)
             }
         }
     } else {
-        /* Boot disabled: cut the rail as the only physical shutdown (no
-         * bus was ever up, so torque-off would be INVALID_STATE). */
-        esp_err_t pe = bsp_py32_set_servo_power(false);
-        if (pe == ESP_OK || pe == ESP_ERR_INVALID_STATE) {
-            s_rail_off = true;
-        } else {
-            ESP_LOGW(TAG, "head: servo power off failed: %s", esp_err_to_name(pe));
+        /* Boot disabled: the caller (app_main) raised the rail even though
+         * the switch is off, so the bus can come up read-only and the live
+         * encoder pose stays readable. Torque stays off. If the rail is
+         * down (fail-safe: settings unreadable) leave it down — read_pose
+         * returns INVALID_STATE and the head stays silent. */
+        bsp_servo_power_status_t st;
+        bsp_py32_get_servo_power_status(&st);
+        if (st.enabled && st.settled) {
+            s_rail_off = false;
         }
-        ESP_LOGI(TAG, "head: servo switch off at boot — power rail cut, servo init skipped (silent)");
+        if (!s_rail_off) {
+            esp_err_t serr = bsp_servo_init();
+            if (serr != ESP_OK) {
+                ESP_LOGW(TAG, "servo init failed: %s", esp_err_to_name(serr));
+            }
+        }
+        ESP_LOGI(TAG, "head: servo switch off at boot — bus %s, encoder %s",
+                 bsp_servo_is_initialized() ? "up" : "down",
+                 bsp_servo_is_initialized() ? "readable" : "unavailable (rail off)");
     }
     s_lock = xSemaphoreCreateMutex();
     if (s_lock == NULL) return ESP_ERR_NO_MEM;
@@ -651,6 +683,7 @@ esp_err_t app_head_init(void)
     s_needs_sync = true;
     s_sync_retry_ticks = 0;
     s_tick_count = 0;
+    s_last_disabled_poll_ms = 0;
     s_stall_streak = 0;
     s_safety_hold_until = 0;
     s_actual_valid = false;
@@ -664,6 +697,12 @@ esp_err_t app_head_init(void)
     s_boot_anchored = false;
     s_commanded = false;
     s_last_pose_log_ms = 0;
+    /* Disabled boot with the bus up: torque is off before the task starts,
+     * so the first disabled tick already holds the read-only contract. */
+    if (!s_enabled && bsp_servo_is_initialized() &&
+        bsp_servo_set_torque(false) == ESP_OK) {
+        s_disabled_torque_dropped = true;
+    }
     if (xTaskCreate(head_task, "app_head", 4096, NULL, 5, &s_task) != pdPASS) {
         return ESP_FAIL;
     }
@@ -882,10 +921,10 @@ void app_head_set_enabled(bool enabled)
         s_dance_active = false;
         s_last_sent_valid = false;
         /* Drop torque if the bus is up so the servos cannot hold
-         * (bounded UART timeouts, cheap under s_lock). The rail cut below
-         * is the slow path: ~200 ms settle, so it runs OUTSIDE s_lock —
-         * camera/http/avatar callers of app_head_* must not be blocked
-         * that long. */
+         * (bounded UART timeouts, cheap under s_lock). The rail stays up
+         * and the bus stays initialised: the head task polls the encoders
+         * read-only at 1 Hz while disabled, and re-enable re-anchors
+         * before any motion. */
         if (bsp_servo_is_initialized() && !s_disabled_torque_dropped) {
             (void)bsp_servo_set_torque(false);
             s_disabled_torque_dropped = true;
@@ -894,20 +933,7 @@ void app_head_set_enabled(bool enabled)
     }
     xSemaphoreGive(s_lock);
 
-    /* Slow rail cut / fast flag clearing run outside s_lock (see above).
-     * The head task owns the retry on its next tick if these fail or the
-     * switch flips again mid-settle. */
-    if (!enabled && !s_rail_off) {
-        esp_err_t pe = bsp_py32_set_servo_power(false);
-        if (pe == ESP_OK || pe == ESP_ERR_INVALID_STATE) {
-            xSemaphoreTake(s_lock, portMAX_DELAY);
-            s_rail_off = true;
-            xSemaphoreGive(s_lock);
-        } else {
-            ESP_LOGW(TAG, "head: servo power off failed: %s (task retries)",
-                     esp_err_to_name(pe));
-        }
-    } else if (enabled) {
+    if (enabled) {
         xSemaphoreTake(s_lock, portMAX_DELAY);
         s_last_cmd_ms = now_ms();
         /* The head task raises the rail + lazy-inits + torque-on when it

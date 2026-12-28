@@ -104,10 +104,16 @@ app_boot_mark_boot_complete()
   `{"field":"servo_enabled","value":false}`，返回 `reboot_required:false`（立即生效）；
   也可用 MCP `set_behavior_flag` 或 `PUT /settings` 的 `behavior.servo_enabled`。
 - 关闭后：舵机任务立即释放力矩并丢弃一切 `look-at / motion / dance` 目标，
-  控制接口仍返回 204 但不会驱动舵机；舵机保持无力矩、安静。
-- 关闭状态下重新上电：`app_head_init()` **完全不调用 `bsp_servo_init()`**——不安装
-  UART1 驱动、不使能力矩、不发任何舵机帧；head 任务仍运行并上报健康心跳（避免
-  被看门狗误判），仅空转。
-- 运行中重新打开：任务按需调用 `bsp_servo_init()`（首次）或恢复力矩，然后强制
-  回读编码器重新锚定规划器，再恢复正常控制。
+  控制接口仍返回 204 但不会驱动舵机；舵机保持无力矩、不产生任何运动目标/时间/速度
+  写入。
+- **只关控制与力矩，位置保持可读**（owner 2026-12-28）：关闭状态下 PY32 舵机电源轨
+  **保持上电**、SCSCL 总线保持初始化，head 任务以 1 Hz 只读 `PRESENT_POSITION_L`
+  刷新 `head_actual`（`GET /state` 返回真实角度，非 null）。
+- 关闭状态下重新上电：`app_main` 在 settings 之后仍上轨电，`app_head_init()`
+  以**只读**方式初始化 `bsp_servo_init()`（不使能力矩），随后 head 任务保持
+  torque off + 1 Hz 只读；不发任何运动目标/anchor 帧。
+- 运行中重新打开：任务先回读编码器 → 写回该位姿 → 再使能力矩
+  （`bsp_servo_anchor_at_boot()`），然后才恢复正常控制——不会一使能就窜动。
 - 关闭状态下 sleep/wake 不会重新使能力矩（`app_head_set_torque(true)` 被开关拦截）。
+- fail-safe 保持不变：settings 不可读（SD 缺失 / init 失败）时仍保持轨电 OFF、
+  总线不初始化、不发任何帧（此时 `head_actual` 为 null）。

@@ -26,6 +26,10 @@ void head_fakes_reset(void)
     s_disabled_torque_dropped = false;
     s_sleep_torque_dropped = false;
     s_sleeping = false;
+    s_actual_valid = false;
+    s_actual_pan = 0.0f;
+    s_actual_tilt = 0.0f;
+    s_last_disabled_poll_ms = 0;
 }
 
 
@@ -192,36 +196,202 @@ static void test_idempotent_set_enabled(void)
     CHECK(s_mutex_held == 0);
     CHECK(head_fakes.torque_calls == 0);
 
-    /* Disable: state change, torque dropped, rail cut. */
+    /* Disable: state change, torque dropped. The rail STAYS up and the bus
+     * stays initialised so the encoder pose stays readable (owner: disabled
+     * = no control / no torque, position readable). No power call here. */
+    int pc0 = head_fakes.power_set_calls;
     app_head_set_enabled(false);
     CHECK(s_mutex_held == 0);
     CHECK(head_fakes.torque_calls == 1);
     CHECK(head_fakes.torque_on == false);
-    CHECK(head_fakes.power_set_calls >= 1);
+    CHECK(head_fakes.power_set_calls == pc0);   /* rail NOT cut */
+    CHECK(head_fakes.power_set == true);        /* rail still up */
 
     /* Idempotent disable again: must release the lock and not repeat. */
     int tc = head_fakes.torque_calls;
-    int pc = head_fakes.power_set_calls;
     app_head_set_enabled(false);
     CHECK(s_mutex_held == 0);
     CHECK(head_fakes.torque_calls == tc);
-    CHECK(head_fakes.power_set_calls == pc);
+    CHECK(head_fakes.power_set_calls == pc0);
 
-    /* Re-enable after the rail is off: state change only. The head task
-     * owns the rail-raise / lazy-init / torque-on ordering, so set_enabled
-     * must not touch the rail or torque here — only the lock. */
+    /* Re-enable: state change only. The head task owns the torque-on /
+     * re-anchor ordering, so set_enabled must not touch the rail or torque
+     * here — only the lock. */
     int tc2 = head_fakes.torque_calls;
-    int pc2 = head_fakes.power_set_calls;
     app_head_set_enabled(true);
     CHECK(s_mutex_held == 0);
     CHECK(head_fakes.torque_calls == tc2);
-    CHECK(head_fakes.power_set_calls == pc2);
+    CHECK(head_fakes.power_set_calls == pc0);
 
     /* Idempotent re-enable: no deadlock, no side effects. */
     app_head_set_enabled(true);
     CHECK(s_mutex_held == 0);
     CHECK(head_fakes.torque_calls == tc2);
-    CHECK(head_fakes.power_set_calls == pc2);
+    CHECK(head_fakes.power_set_calls == pc0);
+}
+
+/* Disabled semantics (owner): the head must drop torque and ignore control,
+ * but keep the rail powered and the bus initialised so the live encoder
+ * pose stays readable. The head task polls PRESENT_POSITION_L at 1 Hz and
+ * never writes a pose / anchor while disabled. */
+static void test_disabled_read_only_keeps_rail(void)
+{
+    head_fakes_reset();
+    test_task_reset_capture();
+    /* Boot disabled with the rail up and the bus not yet initialised
+     * (app_main raises the rail before app_head_init even when off). */
+    s_enabled = false;
+    head_fakes.initialized = false;
+    head_fakes.power_set = true;
+    head_fakes.rail_enabled = true;
+    head_fakes.rail_settled = true;
+    head_fakes.read_pan = 20.0f;
+    head_fakes.read_tilt = 10.0f;
+
+    CHECK(app_head_init() == ESP_OK);
+    /* Disabled boot must bring the bus up read-only (no torque). */
+    CHECK(head_fakes.initialized == true);
+    CHECK(head_fakes.torque_on == false);
+    CHECK(head_fakes.anchor_calls == 0);
+    CHECK(head_fakes.pose_calls == 0);
+
+    /* Tick 1 at now=0: the 1 Hz poll is not yet due (last poll = 0). */
+    CHECK(test_task_run_once() == 1);
+    CHECK(head_fakes.torque_on == false);
+    CHECK(head_fakes.anchor_calls == 0);
+    CHECK(head_fakes.pose_calls == 0);
+    CHECK(head_fakes.power_set == true);   /* rail still up */
+    CHECK(head_fakes.power_set_calls == 0);
+
+    /* Advance 1 s: the disabled poll reads the live encoder and publishes
+     * the actual pose. No write, no torque. */
+    test_advance_ms(1000);
+    CHECK(test_task_run_once() == 1);
+    CHECK(s_actual_valid == true);
+    CHECK(fabsf(s_actual_pan - 20.0f) < 0.01f);
+    CHECK(fabsf(s_actual_tilt - 10.0f) < 0.01f);
+    CHECK(head_fakes.torque_on == false);
+    CHECK(head_fakes.anchor_calls == 0);
+    CHECK(head_fakes.pose_calls == 0);
+    CHECK(head_fakes.power_set_calls == 0);
+
+    /* A pose command while disabled must be ignored (no writes). */
+    int pc = head_fakes.pose_calls;
+    app_head_look_at(35.0f, 20.0f, 500);
+    CHECK(s_mutex_held == 0);
+    test_advance_ms(1000);
+    CHECK(test_task_run_once() == 1);
+    CHECK(head_fakes.pose_calls == pc);
+    CHECK(head_fakes.anchor_calls == 0);
+    CHECK(head_fakes.power_set_calls == 0);
+}
+
+/* Re-enable after a disabled boot with the bus up: the recovery predicate
+ * must fire and the anchor (read → write back → torque on) must run before
+ * any motion, so the head never dashes to a stale goal. */
+static void test_disabled_re_enable_anchors_no_dash(void)
+{
+    head_fakes_reset();
+    test_task_reset_capture();
+    s_enabled = false;
+    head_fakes.initialized = false;
+    head_fakes.power_set = true;
+    head_fakes.rail_enabled = true;
+    head_fakes.rail_settled = true;
+    head_fakes.read_pan = 12.0f;
+    head_fakes.read_tilt = 6.0f;
+
+    CHECK(app_head_init() == ESP_OK);
+    CHECK(head_fakes.initialized == true);
+    test_advance_ms(1000);
+    CHECK(test_task_run_once() == 1);
+    CHECK(s_actual_valid == true);
+    CHECK(head_fakes.anchor_calls == 0);
+
+    /* Re-enable: the head task must anchor at the live pose, not drive. */
+    app_head_set_enabled(true);
+    CHECK(s_mutex_held == 0);
+    CHECK(test_task_run_once() == 1);
+    CHECK(head_fakes.anchor_calls == 1);
+    CHECK(head_fakes.torque_on == true);
+    CHECK(head_fakes.pose_calls == 0);        /* no timed pose write */
+    CHECK(head_fakes.last_moving_speed == 0);
+    CHECK(fabsf(s_pan.pos - 12.0f) < 0.01f);
+    CHECK(fabsf(s_tilt.pos - 6.0f) < 0.01f);
+    CHECK(head_fakes.power_set == true);
+}
+
+/* Fail-safe: if the rail never came up (settings unreadable) the bus must
+ * stay down — no reads, no torque, no writes, and the reported actual pose
+ * stays invalid. */
+static void test_disabled_fail_safe_rail_down(void)
+{
+    head_fakes_reset();
+    test_task_reset_capture();
+    s_enabled = false;
+    head_fakes.initialized = false;
+    head_fakes.power_set = false;
+    head_fakes.rail_enabled = false;
+    head_fakes.rail_settled = false;
+    s_rail_off = true;   /* BSP boot truth: rail LOW until app_main raises it */
+    /* Bus never up at all: torque was never enabled either. */
+    head_fakes.torque_on = false;
+
+    CHECK(app_head_init() == ESP_OK);
+    CHECK(head_fakes.initialized == false);   /* bus never up */
+    /* 1 s so any 1 Hz disabled poll window has elapsed: with the rail down
+     * there is nothing to poll and no read can succeed. */
+    test_advance_ms(1000);
+    CHECK(test_task_run_once() == 1);
+    CHECK(head_fakes.initialized == false);
+    CHECK(head_fakes.torque_on == false);
+    CHECK(head_fakes.anchor_calls == 0);
+    CHECK(head_fakes.pose_calls == 0);
+    CHECK(s_actual_valid == false);
+}
+
+/* Runtime disable (enabled -> disabled): the head must drop torque once,
+ * keep the rail up, and keep polling the encoder — but never write a pose
+ * while disabled, even when the bus was already live. */
+static void test_runtime_disable_keeps_reads_no_writes(void)
+{
+    head_fakes_reset();
+    test_task_reset_capture();
+    head_fakes.read_pan = 5.0f;
+    head_fakes.read_tilt = 3.0f;
+    CHECK(app_head_init() == ESP_OK);
+    CHECK(test_task_run_once() == 1);   /* enabled boot anchor */
+    CHECK(head_fakes.anchor_calls == 1);
+    CHECK(head_fakes.torque_on == true);
+
+    /* Disable at runtime. */
+    int pc0 = head_fakes.power_set_calls;
+    app_head_set_enabled(false);
+    CHECK(s_mutex_held == 0);
+    CHECK(head_fakes.torque_on == false);
+    CHECK(head_fakes.power_set_calls == pc0);   /* rail stays up */
+
+    /* Two seconds of disabled ticks: encoder polled at 1 Hz, no writes,
+     * no anchor. */
+    for (int i = 0; i < 100; ++i) {
+        test_advance_ms(20);
+        CHECK(test_task_run_once() == 1);
+    }
+    CHECK(head_fakes.pose_calls == 0);
+    CHECK(head_fakes.anchor_calls == 1);   /* unchanged from boot */
+    CHECK(head_fakes.torque_on == false);
+    CHECK(head_fakes.power_set_calls == pc0);
+    CHECK(s_actual_valid == true);
+    CHECK(fabsf(s_actual_pan - 5.0f) < 0.01f);
+
+    /* Re-enable: anchor again, torque on, no dash. */
+    int ac = head_fakes.anchor_calls;
+    app_head_set_enabled(true);
+    CHECK(s_mutex_held == 0);
+    CHECK(test_task_run_once() == 1);
+    CHECK(head_fakes.anchor_calls == ac + 1);
+    CHECK(head_fakes.torque_on == true);
+    CHECK(head_fakes.pose_calls == 0);
 }
 
 static void test_torque_anchor_path(void)
@@ -328,6 +498,10 @@ static void test_boot_hold_no_motion_before_command(void)
 int main(void)
 {
     test_idempotent_set_enabled();
+    test_disabled_read_only_keeps_rail();
+    test_disabled_re_enable_anchors_no_dash();
+    test_disabled_fail_safe_rail_down();
+    test_runtime_disable_keeps_reads_no_writes();
     test_torque_anchor_path();
     test_boot_hold_no_motion_before_command();
     if (failures == 0) {

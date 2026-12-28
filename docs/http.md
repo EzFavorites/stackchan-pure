@@ -32,7 +32,7 @@ beats pulling a full HTTP framework into the firmware target.
 | GET    | `/state`         | Snapshot JSON: emotion, mood, face geometry, head pose, head actual, battery, Wi-Fi, audio, camera mode, last sidecar reply |
 | GET    | `/sensors`       | Live IMU / ambient / audio-RMS / body-touch sample   |
 | GET    | `/sensor-history` | Rolling 60-second window of one-per-second sensor snapshots, oldest first |
-| GET    | `/hardware/status` | Servo-power-rail health: `servo_power.enabled` is the master servo switch (`servo_enabled`), `settled` = post-enable settle done |
+| GET    | `/hardware/status` | Servo-power-rail health: `servo_power.enabled` is the physical rail (raised even with `servo_enabled=false`, so encoder reads stay live; `false` only when settings were unreadable / rail failed), `settled` = post-enable settle done |
 | GET    | `/camera/snapshot` | Most recent `/sd/CAPTURE.565` frame as raw QVGA RGB565 BE |
 | GET    | `/state/stream`  | Server-Sent Events stream of state changes          |
 | GET    | `/state/ws`      | WebSocket stream of state changes (RFC 6455)        |
@@ -125,12 +125,17 @@ $ curl http://stackchan.local/state
 ```
 
 `head_actual` is the last encoder-measured pose from the 1 Hz
-supervision poll (`null` until the first successful feedback read);
-`head_pose` is the commanded pose. `battery.voltage_mv` is the sensor
-hub's live supply voltage in millivolts, `null` when no reading is
-available; `battery.percent` is the quantised percentage, `null` when
-the ADC has not produced one yet. `camera_mode` mirrors the camera
-preview mode (`app_avatar_camera_mode`).
+supervision poll (`null` until the first successful feedback read). It
+is **still populated when the master switch (`behavior.servo_enabled`) is
+off**: the head task then polls the encoders read-only (torque off, no
+control frames) so the pose stays readable for the owner's disabled
+semantics. It is `null` only while the bus is down (fail-safe: settings
+unreadable at boot) or before the first successful read. `head_pose` is
+the commanded pose. `battery.voltage_mv` is the sensor hub's live supply
+voltage in millivolts, `null` when no reading is available;
+`battery.percent` is the quantised percentage, `null` when the ADC has
+not produced one yet. `camera_mode` mirrors the camera preview mode
+(`app_avatar_camera_mode`).
 
 `last_reply` is the outcome of the most recent agent-sidecar
 listen round-trip (`null` before the first one): `ok` is `false`
@@ -185,11 +190,13 @@ masking are out of scope for this v1.
 `GET /hardware/status` reports the servo power rail and the master
 servo switch. The firmware drives a PY32 co-processor pin to gate the
 servo rail MOSFET: the BSP drives it LOW at init and the upper layer
-decides — `true` when the master switch (`behavior.servo_enabled`) is on,
-`false` when it is off or settings were unreadable at boot (the servo
-fail-safe cuts the rail). Reach for this route when a head won't move —
-it distinguishes "switch off / rail never came up" from "servos present
-but stuck".
+raises it after settings are confirmed. With the master switch
+(`behavior.servo_enabled`) off the rail **stays raised** (owner 2026-12-28:
+disabled = no control / no torque, position readable), so the live encoder
+pose is still readable via `GET /state` `head_actual`; it is `false` only
+when settings were unreadable at boot (the servo fail-safe cuts the rail).
+Reach for this route when a head won't move — it distinguishes
+"rail never came up" from "servos present but stuck".
 
 ```
 $ curl http://stackchan.local/hardware/status
@@ -202,13 +209,15 @@ $ curl http://stackchan.local/hardware/status
 | `attempts`    | u8   | Enable attempts made (`0` before the rail was raised).       |
 | `settled`     | bool | Whether the post-enable settle delay completed.              |
 
-`enabled:false` means the rail is cut — the servo UART is either never
-initialised (switch off at boot) or left un-energised, and commanded
-poses produce no motion. A boot-time rail failure is also recorded to
-the event ring (`GET /events`, `warn` kind), but that ring is volatile
-and drains on reset, so the status here is the durable-until-reset
-read-out. Scope is servo-power only, not a full PMU / SD / sensor
-rollup.
+`enabled:false` now means the rail is cut only by the fail-safe
+(settings unreadable at boot) — the bus is uninitialised, `head_actual`
+is `null`, and commanded poses produce no motion. When the master switch
+is off but settings were read, `enabled` is `true` (rail up for readable
+encoders) even though torque is off and motion targets are ignored. A
+boot-time rail failure is also recorded to the event ring
+(`GET /events`, `warn` kind), but that ring is volatile and drains on
+reset, so the status here is the durable-until-reset read-out. Scope is
+servo-power only, not a full PMU / SD / sensor rollup.
 
 ## Manual control
 

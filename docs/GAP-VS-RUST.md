@@ -836,6 +836,27 @@ provisioning commit（2026-12-24，主机端构建验证完成，待设备验证
   静音；相机 AEC 后预览亮度正常、无 `RX`/DQBUF 卡死。
 
 
+### 6.2aa 舵机禁用语义：只关控制与力矩、位置可读（2026-12-28，主机测试验证完成，待设备）
+
+- **owner 语义调整**：`servo_enabled=false` 不再是「假断电」——只关
+  「控制指令」与「力矩（torque）」，位置保持可读。disabled 状态下
+  PY32 舵机电源轨保持上电、SCSCL 总线保持初始化，head 任务以 1 Hz
+  只读 `PRESENT_POSITION_L` 刷新 `head_actual`（`GET /state` 返回真实
+  角度，不再 null）。不写任何运动目标/时间/速度、不上扭矩、不产生运动。
+- **启动流程**：`app_main` 在 settings 确认后无条件上轨电（含 disabled）；
+  `app_head_init` disabled 分支以只读方式 `bsp_servo_init()`（不使能
+  扭矩），任务首 tick 即 torque off + 1 Hz 只读。
+- **使能恢复**：disabled→enabled 保持安全 anchoring——先读位姿→写回目标
+  （无运动）→torque on（`bsp_servo_anchor_at_boot()`），不会一使能就窜动。
+- **fail-safe 保留**：settings 不可读（SD 缺失 / init 失败）时仍轨电 OFF、
+  总线不初始化、不发帧（`head_actual` 为 null）。
+- **构建**：`./build.sh build` 通过，mem guard PASS；主机测试全绿
+  （`test_head_lock` 新增 disabled 只读/rail 保持/零写入/re-enable anchor/
+  fail-safe 覆盖）。
+- **待设备**：烧录后核对 disabled 时 `/hardware/status` `servo_power.enabled=true`
+  且舵机无力矩/无动作/无噪声，`/state` `head_actual` 为真实角度；切回
+  enabled=true 时 anchor 顺序（无 dash）后动作正常。
+
 ### 6.3 仍待实现
 
 - **P3d 视觉**：剩余为桌面 permission/render 的设备端观察（6.2r 待设备）
