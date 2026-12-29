@@ -34,6 +34,7 @@
 #include <nimble/nimble_port.h>
 #include <nimble/nimble_port_freertos.h>
 #include "esp_attr.h"
+#include "freertos/idf_additions.h"
 #include "freertos/task.h"
 
 #include "app_audio.h"
@@ -731,7 +732,19 @@ esp_err_t app_ble_init(void)
     ble_hs_cfg.sm_their_key_dist = BLE_SM_PAIR_KEY_DIST_ENC | BLE_SM_PAIR_KEY_DIST_ID;
 
     nimble_port_freertos_init(ble_host_task);
-    xTaskCreate(battery_notify_task, "ble_battery", 2048, NULL, 3, NULL);
+    /* Stack to PSRAM (fallback INTERNAL): battery_notify only reads the
+     * AXP2101 VBAT ADC via app_sensors (I2C) and notifies over GATT — no
+     * SPI-flash write, so no flash-cache-off conflict (docs/MEMORY.md
+     * §5.0). Frees 2 KiB of internal DRAM for the boot-complete floor. */
+    if (xTaskCreatePinnedToCoreWithCaps(battery_notify_task, "ble_battery",
+                                        2048, NULL, 3, NULL, tskNO_AFFINITY,
+                                        MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) != pdPASS) {
+        if (xTaskCreatePinnedToCoreWithCaps(battery_notify_task, "ble_battery",
+                                            2048, NULL, 3, NULL, tskNO_AFFINITY,
+                                            MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT) != pdPASS) {
+            ESP_LOGW(TAG, "battery_notify task create failed");
+        }
+    }
     return ESP_OK;
 }
 
