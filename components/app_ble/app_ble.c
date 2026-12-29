@@ -21,6 +21,7 @@
 #include <string.h>
 
 #include <esp_log.h>
+#include <esp_coexist.h>
 #include <host/ble_gap.h>
 #include <host/ble_gatt.h>
 #include <host/ble_hs.h>
@@ -42,6 +43,13 @@
 #include "stackchan_desktop_protocol.h"
 
 static const char *TAG = "app/ble";
+
+/* Advertising interval (ms).  NimBLE defaults a connectable UND adv to
+ * 30-60 ms, which under WiFi+BLE coexistence preempts the shared
+ * 2.4 GHz radio every few tens of ms and forces WiFi to sleep through
+ * AP beacons (AUTH_EXPIRE / reason 2).  500 ms keeps discovery snappy
+ * while leaving the WiFi time slice far more room.  A/B knob. */
+#define BLE_ADV_ITVL_MS 500
 
 /* ---- UUID bases (128-bit, little-endian byte order) ---- */
 
@@ -400,6 +408,8 @@ static void restart_advertise(void)
     memset(&adv, 0, sizeof(adv));
     adv.conn_mode = BLE_GAP_CONN_MODE_UND;
     adv.disc_mode = BLE_GAP_DISC_MODE_GEN;
+    adv.itvl_min = BLE_GAP_ADV_ITVL_MS(BLE_ADV_ITVL_MS);
+    adv.itvl_max = BLE_GAP_ADV_ITVL_MS(BLE_ADV_ITVL_MS);
     int rc = ble_gap_adv_start(BLE_OWN_ADDR_PUBLIC, NULL, BLE_HS_FOREVER,
                                &adv, gap_event, NULL);
     if (rc != 0) ESP_LOGE(TAG, "adv restart: %d", rc);
@@ -699,6 +709,15 @@ esp_err_t app_ble_init(void)
     load_device_name();
     int rc = nimble_port_init();
     if (rc != 0) { ESP_LOGE(TAG, "nimble_port_init: %d", rc); return ESP_FAIL; }
+    /* WiFi+BLE share one 2.4 GHz radio.  The default coexist policy
+     * (BALANCE) lets advertising events preempt WiFi so often that the
+     * AP drops the station (reason 2/205).  Prefer WiFi so it keeps its
+     * beacons; BLE stays discoverable but yields the radio during WiFi
+     * time slices.  (docs/en/api-guides/coexist.rst). */
+    esp_err_t coex_rc = esp_coex_preference_set(ESP_COEX_PREFER_WIFI);
+    if (coex_rc != ESP_OK) {
+        ESP_LOGW(TAG, "coex prefer wifi failed: %s", esp_err_to_name(coex_rc));
+    }
     ble_hs_cfg.reset_cb = on_reset;
     ble_hs_cfg.sync_cb = on_sync;
     ble_hs_cfg.gatts_register_cb = gatts_register;
