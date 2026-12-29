@@ -92,6 +92,8 @@ static bool s_rwdt_armed;
 static app_boot_pre_reset_hook_t s_pre_reset_hook;
 static volatile bool s_boot_complete;
 static volatile bool s_health_suspended;
+static volatile bool s_health_hold;
+static volatile int64_t s_health_hold_until_us;
 
 static void rwdt_arm(uint32_t timeout_ms)
 {
@@ -137,6 +139,33 @@ bool app_boot_boot_complete(void)
 void app_boot_suspend_health_enforcement(void)
 {
     s_health_suspended = true;
+}
+/* True while a bounded hold is in flight. Self-expires: if a caller sets a
+ * hold and never releases it (or crashes), the window lapses and the
+ * supervisor resumes escalating so a genuinely wedged task is still caught. */
+static bool health_hold_active(void)
+{
+    if (!s_health_hold) return false;
+    if (esp_timer_get_time() >= s_health_hold_until_us) {
+        s_health_hold = false;
+        return false;
+    }
+    return true;
+}
+
+void app_boot_hold_health_enforcement(uint32_t hold_ms, const char *why)
+{
+    s_health_hold_until_us = esp_timer_get_time() + (int64_t)hold_ms * 1000LL;
+    s_health_hold = true;
+    ESP_LOGI(TAG, "watchdog: stale-channel escalation held for %u ms (%s)",
+             (unsigned)hold_ms, why != NULL ? why : "unspecified");
+}
+
+void app_boot_release_health_enforcement(void)
+{
+    if (!s_health_hold) return;
+    s_health_hold = false;
+    ESP_LOGI(TAG, "watchdog: stale-channel escalation hold released");
 }
 
 void app_boot_fault_restart(uint8_t code, const char *why)
@@ -701,7 +730,15 @@ static void supervisor_task(void *arg)
             (esp_timer_get_time() - boot_complete_us) >=
                 (int64_t)APP_BOOT_ENFORCE_GRACE_MS * 1000LL) {
             enforce_ticks++;
-            if ((enforce_ticks % WDT_PERIOD_TICKS) == 0) {
+            if (health_hold_active()) {
+                /* A legitimate blocking window is running on a higher-priority
+                 * task (OTA ed25519 verify + esp_ota flash stream): its
+                 * channels are expected to stall, so skip escalation and clear
+                 * the consecutive-window counter — the post-OTA window must not
+                 * chain with a pre-OTA window into a fault=1 reset. RWDT / task
+                 * WDT feeding below stays active, so a genuine hang is caught. */
+                stale_windows = 0;
+            } else if ((enforce_ticks % WDT_PERIOD_TICKS) == 0) {
                 char names[96];
                 names[0] = '\0';
                 if (app_health_poll_window(names, sizeof(names))) {

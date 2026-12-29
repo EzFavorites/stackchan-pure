@@ -1,4 +1,5 @@
 #include "app_ota.h"
+#include "app_boot.h"
 
 #include <esp_log.h>
 #include <esp_ota_ops.h>
@@ -22,6 +23,12 @@ extern int sc_ed25519_verify(const unsigned char *sig, const unsigned char *msg,
 static const char *TAG = "app/ota";
 
 #define OTA_RTC_MAGIC 0x4F544154u /* "OTAT" */
+
+/* Safety ceiling on the supervisor stale-escalation hold opened around the
+ * verify + flash stream: comfortably above the worst-case 4 MiB verify+write
+ * (~15 s) yet short enough that a genuinely stuck flash path is escalated
+ * again once the window lapses. */
+#define OTA_HEALTH_HOLD_MS 30000u
 
 typedef struct {
     uint32_t magic;
@@ -189,35 +196,70 @@ app_ota_result_t app_ota_perform_update(const uint8_t *body, size_t len)
     }
     const uint8_t *payload = body + APP_OTA_HEADER_LEN;
     const uint8_t *sig = payload + declared;
+
+    /* Hold the supervisor's stale-channel escalation across the whole
+     * verify + flash window (see app_boot.h). Both the ed25519 verify
+     * (CPU-bound here on the httpd task, ~3 s at 2.4 MB, up to ~5 s at the
+     * 4 MiB cap) and the esp_ota stream below keep the highest-priority
+     * runnable task busy without blocking, so the priority-3 input/mdns
+     * channels legitimately stop beating for a few seconds. Left
+     * unguarded the supervisor counts two consecutive 2 s stale windows and
+     * issues a fault=1 controlled reset mid-OTA — the exact regression.
+     * RWDT and the IDF task WDT keep feeding/arming so a real hang is still
+     * caught, and the hold self-expires after OTA_HEALTH_HOLD_MS. */
+    app_boot_hold_health_enforcement(OTA_HEALTH_HOLD_MS, "ota update");
+
     if (sc_ed25519_verify(sig, payload, declared, s_pubkey) != 0) {
         ESP_LOGW(TAG, "ota: signature verification failed");
+        app_boot_release_health_enforcement();
         return APP_OTA_BAD_SIGNATURE;
     }
     ESP_LOGI(TAG, "ota: signature verified, payload %lu bytes — streaming to inactive slot",
              (unsigned long)declared);
 
+    app_ota_result_t res = APP_OTA_FLASH_ERROR;
+    const esp_partition_t *target = NULL;
+    esp_ota_handle_t handle = 0;
+    esp_err_t err = ESP_OK;
+    const size_t chunk = 4096;
     if (s_running_slot < 0) {
         const esp_partition_t *run = esp_ota_get_running_partition();
         s_running_slot = slot_of(run);
     }
-    const esp_partition_t *target = esp_ota_get_next_update_partition(NULL);
+    target = esp_ota_get_next_update_partition(NULL);
     if (target == NULL) {
         ESP_LOGE(TAG, "ota: no inactive OTA partition");
-        return APP_OTA_FLASH_ERROR;
+        goto ota_done;
     }
     if (declared > target->size) {
         ESP_LOGE(TAG, "ota: payload %lu exceeds slot size %lu",
                  (unsigned long)declared, (unsigned long)target->size);
-        return APP_OTA_FLASH_ERROR;
+        goto ota_done;
     }
 
-    esp_ota_handle_t handle = 0;
-    esp_err_t err = esp_ota_begin(target, declared, &handle);
+    err = esp_ota_begin(target, declared, &handle);
     if (err != ESP_OK) {
         ESP_LOGE(TAG, "ota: esp_ota_begin failed: %s", esp_err_to_name(err));
-        return APP_OTA_FLASH_ERROR;
+        goto ota_done;
     }
-    const size_t chunk = 4096;
+    /* Every 16 KiB streamed, block for one tick. Each esp_ota_write()
+     * flashes with the cache off, which stalls BOTH cores for the
+     * erase/program burst (~5-100 ms per 4 KiB), and the httpd task (prio
+     * tskIDLE_PRIORITY+5, above app_sup/input/mdns) otherwise runs the
+     * whole ~3 s stream back-to-back with no scheduler point. app_sup is a
+     * subscribed TWDT task: when it cannot run for CONFIG_ESP_TASK_WDT_
+     * TIMEOUT_S (4 s) the IDF task watchdog aborts on the starved IDLE1,
+     * and the priority-3 input/mdns tasks go two consecutive 2 s windows
+     * stale -> app-supervisor fault=1 controlled reset. The 1-tick block
+     * re-opens the cache and yields the core long enough for app_sup (which
+     * resets the task WDT every tick) and input/mdns to run again, so
+     * neither the 4 s task-watchdog nor the 2 s stale window can elapse.
+     * The added ~150 x 1 ms for a 2.4 MB image is negligible against flash
+     * write time. Keep this on the INTERNAL-stack httpd task: esp_ota_*
+     * disables the flash cache and must not run on a PSRAM-stack task
+     * (docs/MEMORY.md §5.0). */
+    const size_t feed_every = 16u * 1024u;
+    size_t since_feed = 0;
     for (size_t off = 0; off < declared; off += chunk) {
         size_t n = declared - off;
         if (n > chunk) n = chunk;
@@ -226,18 +268,23 @@ app_ota_result_t app_ota_perform_update(const uint8_t *body, size_t len)
             ESP_LOGE(TAG, "ota: esp_ota_write failed at %u: %s",
                      (unsigned)off, esp_err_to_name(err));
             esp_ota_abort(handle);
-            return APP_OTA_FLASH_ERROR;
+            goto ota_done;
+        }
+        since_feed += n;
+        if (since_feed >= feed_every) {
+            vTaskDelay(pdMS_TO_TICKS(1)); /* scheduler point: app_sup + input/mdns run */
+            since_feed = 0;
         }
     }
     err = esp_ota_end(handle);
     if (err != ESP_OK) {
         ESP_LOGE(TAG, "ota: esp_ota_end failed: %s", esp_err_to_name(err));
-        return APP_OTA_FLASH_ERROR;
+        goto ota_done;
     }
     err = esp_ota_set_boot_partition(target);
     if (err != ESP_OK) {
         ESP_LOGE(TAG, "ota: esp_ota_set_boot_partition failed: %s", esp_err_to_name(err));
-        return APP_OTA_FLASH_ERROR;
+        goto ota_done;
     }
 
     int new_slot = slot_of(target);
@@ -246,5 +293,9 @@ app_ota_result_t app_ota_perform_update(const uint8_t *body, size_t len)
     s_ota_rtc.trial_slot = (uint8_t)(new_slot >= 0 ? new_slot : 0);
     s_ota_rtc.prev_slot = (uint8_t)(s_running_slot >= 0 ? s_running_slot : 0);
     ESP_LOGI(TAG, "ota: flush done; new slot armed for a trial boot");
-    return APP_OTA_OK;
+    res = APP_OTA_OK;
+
+ota_done:
+    app_boot_release_health_enforcement();
+    return res;
 }

@@ -80,6 +80,18 @@ bool app_boot_boot_complete(void);
 /// mode: peripherals/tasks are intentionally not started). RWDT feeding
 /// and the boot-stall guard stay active.
 void app_boot_suspend_health_enforcement(void);
+/// Bound the supervisor's stale-channel escalation for `hold_ms` (the OTA
+/// flash window): while active the supervisor keeps feeding RWDT / the
+/// IDF task WDT but skips the per-task staleness escalation, so a
+/// legitimate multi-second blocking window (ed25519 verify + esp_ota
+/// stream) cannot trip a fault=1 controlled reset on an unrelated channel
+/// (input/mdns). It self-expires after `hold_ms` even if the release is
+/// missed, so a genuinely wedged task is still escalated once the window
+/// has passed. The hardware watchdogs stay the backstop throughout.
+void app_boot_hold_health_enforcement(uint32_t hold_ms, const char *why);
+
+/// Clear a pending hold early. No-op when no hold is in flight.
+void app_boot_release_health_enforcement(void);
 
 /// Mirror Wi-Fi credentials into RTC RAM for the next boot.
 void app_boot_cache_wifi(const char *ssid, const char *psk);
