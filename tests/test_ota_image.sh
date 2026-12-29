@@ -36,7 +36,9 @@ rm -f "$KEY" "$KEY2" "$SCFW"
 
 python3 "$TOOL" keygen "$KEY" >/dev/null
 python3 "$TOOL" keygen "$KEY2" >/dev/null
-head -c 12345 /dev/urandom > "$PAYLOAD"
+# 256 KiB: > 4 x 64 KiB so the chunked SHA-512 path in sc_ed25519_verify
+# (SC_OTA_YIELD_EVERY = 64 KiB) is actually exercised end-to-end.
+head -c 262144 /dev/urandom > "$PAYLOAD"
 
 python3 "$TOOL" sign "$KEY" "$PAYLOAD" "$SCFW" >/dev/null
 PUB="$(python3 "$TOOL" pubkey "$KEY")"
@@ -49,7 +51,7 @@ if ! python3 "$TOOL" verify "$PUB" "$SCFW"; then
 fi
 
 # --- 2. The device's C verifier agrees ----------------------------------
-cc -std=c11 -O2 -w \
+cc -std=c11 -O2 -w -DSC_OTA_HOST_NO_FREERTOS \
     -I"$FIRMWARE_DIR/components/app_ota" \
     "$TESTS_DIR/test_ota_image.c" \
     "$FIRMWARE_DIR/components/app_ota/ed25519_core.c" \

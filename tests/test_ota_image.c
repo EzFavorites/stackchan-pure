@@ -21,6 +21,14 @@ void randombytes(unsigned char *p, unsigned long long n)
     (void)n;
     abort();
 }
+/* Host stub for the cooperative scheduler point: count calls so the test
+ * can prove the chunked SHA-512 path actually splits the hash (and still
+ * produces the same digest — the signature must still verify). */
+int sc_ota_yield_count;
+void sc_ota_yield(void)
+{
+    sc_ota_yield_count++;
+}
 
 int main(int argc, char **argv)
 {
@@ -79,6 +87,11 @@ int main(int argc, char **argv)
         fprintf(stderr, "sc_ed25519_verify rejected the image\n");
         return 1;
     }
-    puts("sc_ed25519_verify: OK");
+    if (sc_ota_yield_count == 0) {
+        fprintf(stderr, "chunked SHA-512 never yielded (payload too small?)\n");
+        return 1;
+    }
+    printf("sc_ed25519_verify: OK (%d scheduler points over %lu bytes)\n",
+           sc_ota_yield_count, declared);
     return 0;
 }
