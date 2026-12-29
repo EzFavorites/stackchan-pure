@@ -71,6 +71,13 @@ typedef struct {
 /// and apply the persisted audio volume/mute to the codec. Idempotent.
 esp_err_t app_settings_init(void);
 
+/// Re-read /sd/STACKCHAN.RON after a late power/SD recovery. When the
+/// settings were already loaded, or the SD is still unavailable, this is a
+/// no-op returning the current state (ESP_OK only when loaded). Callers use
+/// it after a late bsp_power_init() success to re-mount the card that was
+/// cold at the first read and recover the persisted config + servo switch.
+esp_err_t app_settings_reload(void);
+
 /// Copy the cached configuration under a short mutex lock.
 /// Bounded-latency token lookup for auth paths (HTTP + rescue): returns the
 /// effective Bearer token (compiled CONFIG_APP_WEB_TOKEN wins; otherwise the

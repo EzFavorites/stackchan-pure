@@ -174,12 +174,53 @@ void app_main(void)
         if (err != ESP_OK) ESP_LOGW(TAG, "py32 init failed: %s", esp_err_to_name(err));
     }
 
+    /* If the AXP2101 rails were not up at the first attempt (a transient
+     * I2C NACK/timeout is recoverable), try once more now that PY32 had a
+     * settling window — but BEFORE the SD/settings read, so a card that is
+     * actually powered by a late-coming rail is not mounted cold and made to
+     * time out. bsp_power_init is idempotent and retries internally. */
+    if (!bsp_power_ready()) {
+        err = bsp_power_init();
+        if (err != ESP_OK) {
+            ESP_LOGW(TAG, "power retry before settings failed: %s", esp_err_to_name(err));
+        } else {
+            ESP_LOGI(TAG, "power rails recovered on retry");
+            /* PY32's servo-power/LED config may have missed a rail that was
+             * still down; re-running init is idempotent and re-does the pin
+             * config + lazy LED ensure now that the bus is proven up. */
+            if (!recovery) {
+                err = bsp_py32_init();
+                if (err != ESP_OK) ESP_LOGW(TAG, "py32 re-init failed: %s", esp_err_to_name(err));
+            }
+        }
+    }
+
     err = app_settings_init();
     if (err != ESP_OK) ESP_LOGW(TAG, "settings init failed: %s", esp_err_to_name(err));
 
     app_wifi_set_state_cb(on_wifi_state);
     bool wifi_ok = app_wifi_connect_blocking(10000);
     app_net_watch_start();
+
+    /* Late power/SD recovery: if the AXP rails only came up after the first
+     * settings read (transient I2C stall), re-mount the card and re-read the
+     * RON now that power + WiFi association have given the rails time to
+     * settle. This restores the persisted token / wake_word_enabled /
+     * agent_sidecar_url / servo switch without requiring a reboot. It is a
+     * no-op when settings already loaded or SD is still absent. */
+    if (!app_settings_loaded()) {
+        if (!bsp_power_ready()) {
+            esp_err_t perr = bsp_power_init();
+            if (perr != ESP_OK) {
+                ESP_LOGW(TAG, "late power recovery failed: %s", esp_err_to_name(perr));
+            }
+        }
+        if (bsp_power_ready()) {
+            if (app_settings_reload() == ESP_OK) {
+                ESP_LOGI(TAG, "settings recovered after late power/SD bring-up");
+            }
+        }
+    }
 
     if (recovery) {
         /* Recovery is no longer an offline serial-only mode: the rescue
