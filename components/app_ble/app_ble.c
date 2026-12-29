@@ -100,6 +100,11 @@ MY_UUID16_INIT(CHR_BLUFI_WRITE, 0xFF01);
 MY_UUID16_INIT(CHR_BLUFI_NOTIFY, 0xFF02);
 MY_UUID16_INIT(CHR_NUS_RX, 0x0002);
 MY_UUID16_INIT(CHR_NUS_TX, 0x0003);
+/* Battery service 0x180F (LE, value in host byte order; NimBLE writes
+ * the AD-encoded UUID little-endian). Published in the advertising
+ * packet so a central (iOS battery widget / desktop) can match the
+ * device at scan time — same as the Rust reference. */
+MY_UUID16_INIT(BATTERY_SVC, 0x180F);
 
 /* ---- Runtime state ---- */
 
@@ -405,14 +410,32 @@ static int gatt_chr_access(uint16_t conn_handle, uint16_t attr_handle,
 
 static void restart_advertise(void)
 {
+    /* On-air AD contract (byte-for-byte the Rust reference):
+     * Flags + Battery 0x180F (16-bit UUID) + CompleteLocalName.
+     * Without these a scanning central sees an unnamed, service-less
+     * advertiser it cannot identify, so it terminates right after
+     * connect with reason 0x13 (BLE_HS_HCI_ERR(0x13) = 531, "Remote
+     * User Terminated Connection"). */
+    struct ble_hs_adv_fields fields;
+    memset(&fields, 0, sizeof(fields));
+    fields.flags = BLE_HS_ADV_F_DISC_GEN | BLE_HS_ADV_F_BREDR_UNSUP;
+    fields.uuids16 = &BATTERY_SVC;
+    fields.num_uuids16 = 1;
+    fields.uuids16_is_complete = 1;
+    fields.name = (const uint8_t *)s_device_name;
+    fields.name_len = (uint8_t)strlen(s_device_name);
+    fields.name_is_complete = 1;
+    int rc = ble_gap_adv_set_fields(&fields);
+    if (rc != 0) ESP_LOGE(TAG, "adv set fields: %d", rc);
+
     struct ble_gap_adv_params adv;
     memset(&adv, 0, sizeof(adv));
     adv.conn_mode = BLE_GAP_CONN_MODE_UND;
     adv.disc_mode = BLE_GAP_DISC_MODE_GEN;
     adv.itvl_min = BLE_GAP_ADV_ITVL_MS(BLE_ADV_ITVL_MS);
     adv.itvl_max = BLE_GAP_ADV_ITVL_MS(BLE_ADV_ITVL_MS);
-    int rc = ble_gap_adv_start(BLE_OWN_ADDR_PUBLIC, NULL, BLE_HS_FOREVER,
-                               &adv, gap_event, NULL);
+    rc = ble_gap_adv_start(BLE_OWN_ADDR_PUBLIC, NULL, BLE_HS_FOREVER,
+                           &adv, gap_event, NULL);
     if (rc != 0) ESP_LOGE(TAG, "adv restart: %d", rc);
 }
 
@@ -425,6 +448,24 @@ static int gap_event(struct ble_gap_event *event, void *arg)
             s_conn_handle = event->connect.conn_handle;
             ESP_LOGI(TAG, "connected handle=%d", s_conn_handle);
             stackchan_desktop_framer_reset(&s_framer);
+            /* Wi-Fi CONNECTED + BLE CONNECTED uses a 50/50 coex time
+             * slice; every connection event that lands in the Wi-Fi
+             * slice can preempt it and the STA misses AP beacons
+             * (drops with reason 2 / 205).  Fewer, longer events keep
+             * the shared-RF churn low.  The NUS desktop protocol is
+             * ~1 Hz JSON, so 30-50 ms is plenty and latency=1 halves
+             * the per-connection airtime. */
+            struct ble_gap_upd_params up;
+            memset(&up, 0, sizeof(up));
+            up.itvl_min = 24;   /* 30 ms, in 1.25 ms units */
+            up.itvl_max = 40;   /* 50 ms, in 1.25 ms units */
+            up.latency = 1;
+            up.supervision_timeout = 50; /* 500 ms, in 10 ms units */
+            up.min_ce_len = 0;
+            up.max_ce_len = 0;
+            int uprc = ble_gap_update_params(event->connect.conn_handle, &up);
+            if (uprc != 0)
+                ESP_LOGW(TAG, "conn params update rc=%d", uprc);
         } else {
             ESP_LOGW(TAG, "connect failed: %d", event->connect.status);
             s_conn_handle = BLE_HS_CONN_HANDLE_NONE;
@@ -435,6 +476,20 @@ static int gap_event(struct ble_gap_event *event, void *arg)
         s_conn_handle = BLE_HS_CONN_HANDLE_NONE;
         s_authenticated = false;
         restart_advertise();
+        break;
+    case BLE_GAP_EVENT_CONN_UPDATE:
+        /* Which interval/latency the central actually settled on — the
+         * test worker's ground truth for the coex airtime budget. */
+        if (event->conn_update.status == 0) {
+            struct ble_gap_conn_desc cd;
+            if (ble_gap_conn_find(event->conn_update.conn_handle, &cd) == 0) {
+                ESP_LOGI(TAG, "conn updated: itvl=%d latency=%d",
+                         cd.conn_itvl, cd.conn_latency);
+            }
+        } else {
+            ESP_LOGI(TAG, "conn update rejected status=%d",
+                     event->conn_update.status);
+        }
         break;
     case BLE_GAP_EVENT_ENC_CHANGE:
         s_authenticated = is_secured(event->enc_change.conn_handle);
