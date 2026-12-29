@@ -261,7 +261,8 @@
   上传在该任务内执行，不阻塞启动与 Web。
 - Web：`GET /sensors` 返回完整 `SensorsSnapshot`（`audio_rms` 暂为 0.0，
   RX 麦克风 RMS 留待 P3，避免动 P0 音频链路）；SSE `battery.percent` 填入
-  AXP2101 实际读数；`voltage_mv` 保持 null（与 Rust 固件一致）。
+  AXP2101 实际读数；`voltage_mv` 也来自 AXP2101 VBAT ADC（1 mV/LSB、
+  REG 0x34/0x35，实测 4091–4204 mV；读失败才 null）。
 - 设备端实测：`/sensors` 200，IMU `(0.018, 0.992, 0.005) g` / gyro 近零，
   `ambient_lux=4.65`，`body_touch=(0,0,0)`，`battery.percent=100`；
   音频回归 `samples_written=53562`、`codec_write_failures=0`、`last_play_ms=2186`。

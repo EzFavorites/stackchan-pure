@@ -97,7 +97,7 @@ ESP32-S3 只有 512 KiB 内部 SRAM（部分被 cache/外设/ROM 占用）。实
 - `camera`（8192, core1）、`wake_word`（4096, core1）——core1 高负载时序路径，暂缓；`audio_dbg`（已 PSRAM，precedent）。
 - `ota_trial`（4096）——flash 写任务之一（触发列表见 §5.0）；httpd（10240）、rescue httpd（6144）——控制面/flash 写保守保留；main（8192）、`app_sup`（3584）、`audio_play/rx`、`desktop_ctrl/out`、`ble_battery`。
 
-**预期**（以基线设备实测为基线推算，设备未验证，`[INFERENCE]`）：BLE 点 free ≈ 34 + 62.5 ≈ 96.5 KiB（>56 门槛，BLE 应启动）；boot complete ≈ 29 + 62.5 − BLE_consumption；只要 BLE controller 运行期占用 <59.5 KiB，boot complete ≥32 KiB。
+**实测**（2026-12-29 设备验收轮，`[INFERENCE]` 已解除）：迁移后 BLE 点内部 free ≥56 KiB（门槛），BLE **不再被 skip**（`mem: skipped ble` 未出现），boot complete 内部 free ≈ **35–36 KiB**（≥32 KiB 下限），均满足 §3 预算上限。
 
 ### 5.2 BT/MSYS 归属核实结论（map 实证，2026-12-24 build）
 

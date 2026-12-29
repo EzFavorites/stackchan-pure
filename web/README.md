@@ -46,13 +46,14 @@ src/
   styles.css                - tactical theme (Stack-chan physical DNA), sidebar + status bar
   types.ts                  - AvatarSnapshot / Settings shapes
   auth.ts                   - localStorage Bearer token + authedFetch wrapper
-  store.ts                  - Solid signals: snapshot, conn, toast
+  store.ts                  - Solid signals: snapshot, conn, toast; polls GET /state
   i18n.ts                   - UI locale (en/zh): t(), wire-vocabulary labels, persistence
   components/
-    Sidebar.tsx             - section nav, brand, link status
+    Sidebar.tsx             - section nav, brand, link status (driven by /state poll)
     StatusBar.tsx           - sticky telemetry strip (face + emotion + pose + battery + wifi + audio)
     FaceGlyph.tsx           - schematic SVG mirroring the LCD face from /state
-    ConnStatus.tsx          - SSE connection dot (legacy, now also in Sidebar foot)
+    AuthDialog.tsx          - in-app modal for the Bearer token (replaces window.prompt)
+    ConnStatus.tsx          - auth readiness row: off / ready / token needed
     State.tsx               - Status page detail rows
     Emotion.tsx             - emotion presets + hold + reset
     LookAt.tsx              - pan/tilt sliders
@@ -90,3 +91,22 @@ is the firmware *speech* locale (`en` / `zh`, backed by baked PCM under
 `dist/index.html`; the build script then runs `gzip -9 -k` to produce
 `dist/index.html.gz` alongside it. Only `dist/index.html` is tracked (the
 firmware builds without Node); the gzip is a local byproduct.
+
+## Live state + auth
+
+The dashboard does **not** hold an `EventSource` on `/state/stream`: the
+firmware's stream endpoint is one-shot (single frame, then server-side
+close), and that close fires `EventSource.onerror` even on a normal
+close — the old UI read every good snapshot as "link down". Instead
+`store.ts` polls `GET /state` once per second (exponential backoff with
+jitter on failure), which matches the one-shot semantics and keeps the
+sidebar link status truthful.
+
+Auth: the four always-auth routes (`/restart`, `/factory-reset`,
+`/firmware/update`, `GET /settings/backup`) run through `authedFetch`
+(`auth.ts`). On 401 the in-app `AuthDialog` asks for the Bearer token and
+retries once — a replacement for the old `window.prompt()`. `ConnStatus`
+derives an auth-readiness row from `GET /settings`'s `auth.token` field
+(`***` = configured) plus this browser's stored token: **off** (device has
+no token — the four routes answer 401 for everyone), **ready** (configured
++ browser holds the token), or **token needed** (configured but not held).
