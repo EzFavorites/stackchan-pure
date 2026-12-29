@@ -91,13 +91,15 @@ ESP32-S3 只有 512 KiB 内部 SRAM（部分被 cache/外设/ROM 占用）。实
 | `web_guard` | 4096 | NO_AFF | 仅 GET /health；无 flash 写 |
 | `app_head` | 4096 | NO_AFF | 编码器 + 舵机；无 flash 写 |
 
-合计迁移代码 15 个任务、**68096 B ≈ 66.5 KiB** 任务栈从内部 → PSRAM（TCB 仍内部，`pvPortMalloc`）。其中 `ws_state` 是**懒创建**（`app_web_state.c` 每个 WS 连接才建）→ BLE 门槛点实际已释放 **14 个 = 62.5 KiB**（对应早先 commit 标题里的 14）。
+合计迁移代码 15 个任务、**68096 B ≈ 66.5 KiB** 任务栈从内部 → PSRAM（TCB 仍内部，`pvPortMalloc`）。其中 `ws_state` 是**懒创建**（`app_web_state.c` 每个 WS 连接才建）、`app_esp_now` 是**配置门控**（`esp_now.enabled=false` 时不创建）、`chime` 是**配置门控**（`hourly_chime_enabled=false` 时不创建，任务在 create 前即 return）→ BLE 门槛点实际释放 **12 个 = 55808 B ≈ 54.5 KiB**（本机日志 `mem[ble]` 34 KiB 基线 + 54.5 KiB 迁移 → 预期 ≈88.5 KiB，≥56 KiB 门槛）。
 
 保留 INTERNAL（时序关键或 flash 写）：
 - `camera`（8192, core1）、`wake_word`（4096, core1）——core1 高负载时序路径，暂缓；`audio_dbg`（已 PSRAM，precedent）。
-- `ota_trial`（4096）——flash 写任务之一（触发列表见 §5.0）；httpd（10240）、rescue httpd（6144）——控制面/flash 写保守保留；main（8192）、`app_sup`（3584）、`audio_play/rx`、`desktop_ctrl/out`、`ble_battery`。
+- `ota_trial`（4096）——flash 写任务之一（触发列表见 §5.0）；httpd（10240）、rescue httpd（6144）——控制面/flash 写保守保留；main（8192）、`app_sup`（3584）、`audio_play/rx`。
 
-**实测**（2026-12-29 设备验收轮，`[INFERENCE]` 已解除）：迁移后 BLE 点内部 free ≥56 KiB（门槛），BLE **不再被 skip**（`mem: skipped ble` 未出现），boot complete 内部 free ≈ **35–36 KiB**（≥32 KiB 下限），均满足 §3 预算上限。
+再迁（2026-12-29，本任务）：`desktop_ctrl`（8192）、`desktop_out`（4096）、`ble_battery`（2048）→ PSRAM（fallback INTERNAL）。三者只写 SD（`/sd/DEVICE.NAM`、folder push、`bsp_sd_*`）与读 I2C/GATT，不触发 `spi_flash_disable_interrupts_caches_and_other_cpu()`（SD 走 SDMMC/SPI 总线，§5.0），无 flash-cache-off 冲突。再释放 **14336 B = 14 KiB** 内部 DRAM（BLE+desktop 运行期成本从 aaf0643 实测 53 KiB 降到 ≈39 KiB），把 boot complete 从 ≈35.5 KiB（BLE+desktop 已起）提到 **≈49.5 KiB**，留足 32 KiB 下限之上的余量。
+
+**实测**（2026-12-29，本任务）：`/tmp/testharness/out` 中**最新设备日志为 `448b099`（2026-12-28 15:53）——早于 `7063298` 迁移**，故该轮日志全部是迁移前固件（`mem[ble]: internal=34 KiB` → `skipped ble`，`boot complete: 34 KiB`）。`7063298`/`0ca41f2` 之后的**设备验收日志不存在**；此前 §5.1 结尾「迁移后实测 35–36 KiB / BLE 不再 skip」**无设备证据**，已更正。预期（由迁移前 34 KiB 基线 + 12 个活跃迁移栈 54.5 KiB 推算）：BLE 点 ≈88.5 KiB ≥56 门槛 → BLE 起；BLE+desktop 成本按 aaf0643 实测 53 KiB、再迁 desktop/ble_battery 后降为 ≈39 KiB → boot complete ≈49.5 KiB（≥32 KiB 下限）。**需设备验收轮实测确认**（本任务只改代码，不烧录）。
 
 ### 5.2 BT/MSYS 归属核实结论（map 实证，2026-12-24 build）
 

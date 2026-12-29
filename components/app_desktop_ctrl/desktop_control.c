@@ -20,6 +20,7 @@
 #include "esp_system.h"
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
+#include "freertos/idf_additions.h"
 #include "freertos/queue.h"
 #include "freertos/task.h"
 
@@ -468,11 +469,28 @@ esp_err_t app_desktop_control_start(void)
     s_rx_q = xQueueCreate(8, sizeof(rx_item_t));
     if (s_out_q == NULL || s_rx_q == NULL) return ESP_ERR_NO_MEM;
 
-    BaseType_t ok = xTaskCreate(desktop_control_task, "desktop_ctrl", 8192,
-                                NULL, 5, &s_task);
+    /* Stack to PSRAM (fallback INTERNAL) so BLE's 56 KiB boot reserve and
+     * the boot-complete 32 KiB floor hold: desktop_control only writes SD
+     * (/sd/DEVICE.NAM, folder push) and the RTC via bsp_rtc_set_epoch
+     * (I2C). SD-card writes go over SDMMC/SPI and do NOT disable flash
+     * cache (docs/MEMORY.md §5.0), so no flash-cache-off conflict. */
+    BaseType_t ok = xTaskCreatePinnedToCoreWithCaps(
+        desktop_control_task, "desktop_ctrl", 8192, NULL, 5, &s_task,
+        tskNO_AFFINITY, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (ok != pdPASS) {
+        ok = xTaskCreatePinnedToCoreWithCaps(
+            desktop_control_task, "desktop_ctrl", 8192, NULL, 5, &s_task,
+            tskNO_AFFINITY, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+    }
     if (ok != pdPASS) return ESP_ERR_NO_MEM;
-    ok = xTaskCreate(desktop_outbound_task, "desktop_out", 4096,
-                     NULL, 4, NULL);
+    ok = xTaskCreatePinnedToCoreWithCaps(
+        desktop_outbound_task, "desktop_out", 4096, NULL, 4, NULL,
+        tskNO_AFFINITY, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (ok != pdPASS) {
+        ok = xTaskCreatePinnedToCoreWithCaps(
+            desktop_outbound_task, "desktop_out", 4096, NULL, 4, NULL,
+            tskNO_AFFINITY, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+    }
     if (ok != pdPASS) return ESP_ERR_NO_MEM;
 
     app_ble_set_desktop_inbound_cb(inbound_cb);
