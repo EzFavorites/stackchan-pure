@@ -906,7 +906,7 @@ provisioning commit（2026-12-24，主机端构建验证完成，待设备验证
 - tracker 真实场景精度。
 - 舵机 >30° 物理 anchor。
 - camera follow 动头。
-- `battery.voltage_mv`（null 语义 / AXP ADC）。
+- `battery.voltage_mv`（AXP ADC 已接：1 mV/LSB、REG 0x34/0x35、失败返回 null；待设备实测）。
 - log boot 高 uptime。
 - web 自动化测试（手工 Orca 浏览器已验）。
 - 屏幕朝相机位姿已移走需手摆。

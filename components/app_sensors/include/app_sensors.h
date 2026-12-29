@@ -16,6 +16,8 @@ typedef struct {
     uint8_t body_touch[3];    /* left, centre, right — 0..3 */
     bool battery_valid;
     uint8_t battery_percent;  /* 0..100 */
+    bool battery_voltage_valid;
+    uint16_t battery_voltage_mv;  /* AXP2101 VBAT ADC, millivolts */
 } app_sensors_snapshot_t;
 
 /// Start the single deadline-driven sensor polling task. Idempotent.
@@ -37,6 +39,10 @@ void app_sensors_set_audio_rms(float rms);
 /// Convenience for SSE AvatarSnapshot.battery.percent.
 /// Returns -1 when the gauge has not reported a valid reading yet.
 int app_sensors_battery_percent(void);
+
+/// Convenience for the /state battery.voltage_mv field (AXP2101 VBAT ADC).
+/// Returns -1 when no valid reading is cached yet.
+int app_sensors_battery_voltage_mv(void);
 
 #define APP_SENSOR_HISTORY_CAP 60
 

@@ -1,8 +1,11 @@
 #include "bsp_cores3.h"
+#include "bsp_power_vbat.h"
 
 #include <esp_log.h>
+#include <esp_timer.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
+#include "hw_trace.h"
 
 /*
  * Power / IO-expander init, ported verbatim from xiaozhi-esp32 CoreS3:
@@ -19,6 +22,13 @@ static const char *TAG = "bsp/power";
 
 static i2c_master_dev_handle_t s_axp2101;
 static i2c_master_dev_handle_t s_aw9523;
+
+/* AXP2101 VBAT ADC: 14-bit reading split over REG 0x34[5:0]/0x35[7:0],
+ * 1 mV/LSB (datasheet §6.10). */
+#define AXP_REG_VBAT_H       0x34
+#define AXP_REG_VBAT_L       0x35
+#define AXP_VBAT_MIN_MV      2500u
+#define AXP_VBAT_MAX_MV      4400u
 
 static esp_err_t add_device(uint8_t addr, i2c_master_dev_handle_t *out)
 {
@@ -155,6 +165,39 @@ esp_err_t bsp_power_read_usb_present(bool *out_present)
     esp_err_t err = reg_read(s_axp2101, 0x00, &val);
     if (err != ESP_OK) return err;
     *out_present = (val & (1u << 5)) != 0;
+    return ESP_OK;
+}
+
+/* AXP2101 VBAT ADC (REG 0x34/0x35). Conversion is pure (host-testable);
+ * here we add the I2C read and a plausible-range gate so a dead bus or a
+ * missing cell yields an error (caller reports null) instead of a garbage
+ * millivolt value. */
+esp_err_t bsp_power_read_battery_voltage_mv(uint16_t *out_mv)
+{
+    if (s_axp2101 == NULL || out_mv == NULL) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    uint8_t hi = 0, lo = 0;
+    esp_err_t err = reg_read(s_axp2101, AXP_REG_VBAT_H, &hi);
+    if (err != ESP_OK) return err;
+    err = reg_read(s_axp2101, AXP_REG_VBAT_L, &lo);
+    if (err != ESP_OK) return err;
+
+    uint16_t mv = bsp_power_vbat_raw_to_mv(hi, lo);
+    if (mv < AXP_VBAT_MIN_MV || mv > AXP_VBAT_MAX_MV) {
+        /* Rate-limit: a missing/unpowered cell otherwise spams the log at
+         * the 1 Hz poll rate and drags the sensor task. */
+        static int64_t s_last_warn_us;
+        int64_t now = esp_timer_get_time();
+        if (now - s_last_warn_us >= 2000000) {
+            s_last_warn_us = now;
+            HW_LOGW("power",
+                    "battery voltage out of range: %u mV (0x%02x/0x%02x)",
+                    (unsigned)mv, hi, lo);
+        }
+        return ESP_ERR_INVALID_SIZE;
+    }
+    *out_mv = mv;
     return ESP_OK;
 }
 

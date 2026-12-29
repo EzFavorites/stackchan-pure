@@ -170,6 +170,7 @@ esp_err_t app_sensors_get(app_sensors_snapshot_t *out)
 int app_sensors_get_history(app_sensors_snapshot_t *out, uint32_t *age, int max)
 { (void)out; (void)age; (void)max; return 0; }
 int app_sensors_battery_percent(void) { return -1; }
+int app_sensors_battery_voltage_mv(void) { return -1; }
 
 /* app_sidecar */
 void app_sidecar_set_reply_cb(app_sidecar_reply_cb_t cb) { (void)cb; g_sidecar_cb_calls++; }
