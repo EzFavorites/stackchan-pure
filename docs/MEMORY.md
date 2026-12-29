@@ -64,7 +64,7 @@ ESP32-S3 只有 512 KiB 内部 SRAM（部分被 cache/外设/ROM 占用）。实
 
 - **触发**：`nvs_set_*`/`nvs_commit`、`esp_ota_begin/write/end`、`esp_partition_write/erase`、`spi_flash_*` 直接写擦——它们内部调用 `spi_flash_disable_interrupts_caches_and_other_cpu()`（`spi_flash_os_func_app.c`）。
 - **不触发**：SD 卡写（`bsp_sd_write_*` 走 SDMMC/SPI 总线，不是 SPI flash，不禁 cache）；httpd/websocket/console 的 SD 写路径（`/settings`、`/crash/clear`、`/camera/snapshot`、`handle_set_name`、`handle_file_end`）同理不禁 cache。
-- **仓库内唯一真正触发 flash cache-off 的任务**：`ota_trial`（`app_ota.c:153`，调 `esp_ota_write`）；以及 main 任务启动时的一次 `nvs_flash_init`（`app_main.c`）。
+- **仓库内会触发 flash cache-off 的执行上下文**（全部在 INTERNAL 栈上，故 PSRAM 栈迁移安全）：`httpd`（`h_firmware_update` 内联 OTA 的 `esp_ota_begin/write/end`）、`main`（开机 `nvs_flash_init`）、`ota_trial`（`rewrite_ota_seq` 的 `esp_ota_set_boot_partition`/`esp_ota_*`，`app_ota.c`）、WiFi 任务（PHY cal 写 NVS，`esp_phy_enable` 在 WiFi 任务内部执行；`esp_wifi_start` 只是 post-and-wait 桩）。
 - 由此，httpd/控制面栈虽写 SD，**不触发 cache-off**；但仍保守保留 INTERNAL（控制面，任务栈大 10 KiB，见 §5.2）。
 
 ### 5.1 任务栈 PSRAM 迁移（2026-12-29，`mem-ble`）
@@ -91,13 +91,13 @@ ESP32-S3 只有 512 KiB 内部 SRAM（部分被 cache/外设/ROM 占用）。实
 | `web_guard` | 4096 | NO_AFF | 仅 GET /health；无 flash 写 |
 | `app_head` | 4096 | NO_AFF | 编码器 + 舵机；无 flash 写 |
 
-合计迁移 **68096 B ≈ 66.5 KiB** 任务栈从内部 → PSRAM（TCB 仍内部，`pvPortMalloc`）。
+合计迁移代码 15 个任务、**68096 B ≈ 66.5 KiB** 任务栈从内部 → PSRAM（TCB 仍内部，`pvPortMalloc`）。其中 `ws_state` 是**懒创建**（`app_web_state.c` 每个 WS 连接才建）→ BLE 门槛点实际已释放 **14 个 = 62.5 KiB**（对应早先 commit 标题里的 14）。
 
 保留 INTERNAL（时序关键或 flash 写）：
 - `camera`（8192, core1）、`wake_word`（4096, core1）——core1 高负载时序路径，暂缓；`audio_dbg`（已 PSRAM，precedent）。
-- `ota_trial`（4096）——唯一 flash 写任务；httpd（10240）、rescue httpd（6144）——控制面保守保留；main（8192）、`app_sup`（3584）、`audio_play/rx`、`desktop_ctrl/out`、`ble_battery`。
+- `ota_trial`（4096）——flash 写任务之一（触发列表见 §5.0）；httpd（10240）、rescue httpd（6144）——控制面/flash 写保守保留；main（8192）、`app_sup`（3584）、`audio_play/rx`、`desktop_ctrl/out`、`ble_battery`。
 
-**预期**（以基线设备实测为基线推算，设备未验证，`[INFERENCE]`）：BLE 点 free ≈ 34 + 66.5 ≈ 100 KiB（>56 门槛，BLE 应启动）；boot complete ≈ 29 + 66.5 − BLE_consumption；只要 BLE controller EMI <63 KiB，boot complete ≥32 KiB。
+**预期**（以基线设备实测为基线推算，设备未验证，`[INFERENCE]`）：BLE 点 free ≈ 34 + 62.5 ≈ 96.5 KiB（>56 门槛，BLE 应启动）；boot complete ≈ 29 + 62.5 − BLE_consumption；只要 BLE controller 运行期占用 <59.5 KiB，boot complete ≥32 KiB。
 
 ### 5.2 BT/MSYS 归属核实结论（map 实证，2026-12-24 build）
 

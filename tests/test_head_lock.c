@@ -1,4 +1,5 @@
 #include "test_head_lock.h"
+#include "esp_heap_caps.h"
 #include <stdio.h>
 #include <string.h>
 #include <stdio.h>
@@ -189,6 +190,11 @@ static void test_idempotent_set_enabled(void)
     head_fakes_reset();
     CHECK(app_head_init() == ESP_OK);
     CHECK(s_lock != NULL);
+    /* The head task stack lives in PSRAM (mem-ble): the caps/core passed to
+     * the task-create API must be the SPIRAM preference on the intended
+     * core/affinity (the stub records them so a regression is caught). */
+    CHECK(s_test_task_caps == (MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+    CHECK(s_test_task_core == tskNO_AFFINITY);
 
     /* Default enabled=true: idempotent re-enable must release the lock and
      * not touch the servo bus. */

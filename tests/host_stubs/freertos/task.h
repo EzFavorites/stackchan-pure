@@ -28,6 +28,12 @@ static jmp_buf s_test_task_env;
 static int s_test_task_armed;
 static uint32_t s_test_task_delayed_ticks;
 static int s_test_task_delay_count;   /* vTaskDelay calls in this run_once */
+/* Recorded by the WithCaps create path so host tests can assert the memory
+ * caps / core affinity the firmware actually asks for (a stub that discards
+ * them would let a SPIRAM->INTERNAL regression pass silently). */
+static uint32_t s_test_task_caps;
+static int s_test_task_core;
+static const char *s_test_task_name;
 
 BaseType_t xTaskCreate(TaskFunction_t pvTaskCode, const char *pcName,
                        uint32_t ulStackDepth, void *pvParameters,
@@ -51,8 +57,9 @@ BaseType_t xTaskCreatePinnedToCoreWithCaps(TaskFunction_t pvTaskCode,
                                            int xCoreID,
                                            uint32_t uxMemoryCaps)
 {
-    (void)xCoreID;
-    (void)uxMemoryCaps;
+    s_test_task_core = xCoreID;
+    s_test_task_caps = uxMemoryCaps;
+    s_test_task_name = pcName;
     return xTaskCreate(pvTaskCode, pcName, ulStackDepth, pvParameters,
                        uxPriority, pxCreatedTask);
 }
@@ -92,4 +99,7 @@ static void test_task_reset_capture(void)
     s_test_task_runs = 0;
     s_test_task_armed = 0;
     s_test_task_delayed_ticks = 0;
+    s_test_task_caps = 0;
+    s_test_task_core = 0;
+    s_test_task_name = 0;
 }
