@@ -684,17 +684,30 @@ static const struct ble_gatt_svc_def gatt_svcs[] = {
 /* Host init                                                           */
 /* ------------------------------------------------------------------ */
 
-static void on_sync(void)
+/* The GATT services must be queued with ble_gatts_add_svcs() before the
+ * host task starts: NimBLE registers the queued service definitions in
+ * ble_gatts_start(), which ble_hs_start() runs once during host bring-up
+ * (before sync_cb/on_sync fires).  Calling ble_gatts_add_svcs() from
+ * on_sync() queues the services after that one-time registration pass, so
+ * the ATT database stays empty and centrals (e.g. macOS CoreBluetooth)
+ * see "No primary services found".  This mirrors the bleprph pattern
+ * (gatt_svr_init() runs before nimble_port_freertos_init()). */
+static int ble_register_services(void)
 {
     int rc;
     ble_svc_gap_init();
     ble_svc_gatt_init();
 
     rc = ble_gatts_count_cfg(gatt_svcs);
-    if (rc != 0) { ESP_LOGE(TAG, "count_cfg: %d", rc); return; }
+    if (rc != 0) { ESP_LOGE(TAG, "count_cfg: %d", rc); return rc; }
     rc = ble_gatts_add_svcs(gatt_svcs);
-    if (rc != 0) { ESP_LOGE(TAG, "add_svcs: %d", rc); return; }
+    if (rc != 0) { ESP_LOGE(TAG, "add_svcs: %d", rc); return rc; }
+    return 0;
+}
 
+static void on_sync(void)
+{
+    int rc;
     rc = ble_svc_gap_device_name_set(s_device_name);
     if (rc != 0) ESP_LOGE(TAG, "device_name: %d", rc);
 
@@ -777,6 +790,10 @@ esp_err_t app_ble_init(void)
     ble_hs_cfg.reset_cb = on_reset;
     ble_hs_cfg.sync_cb = on_sync;
     ble_hs_cfg.gatts_register_cb = gatts_register;
+    /* Queue the static GATT services before the host task starts so
+     * NimBLE registers them in ble_gatts_start() during bring-up. */
+    rc = ble_register_services();
+    if (rc != 0) return ESP_FAIL;
 
     /* Security: display + numeric-compare passkey, MITM + bonding. */
     ble_hs_cfg.sm_io_cap = BLE_SM_IO_CAP_DISP_YES_NO;
