@@ -134,6 +134,7 @@ void apply_flags_locked(void)
     app_settings_t cfg;
     if (app_settings_get(&cfg) == ESP_OK) {
         bool led_was = s.led_enabled;
+        uint8_t peak_old = s.led_peak;
         s.soliloquy_enabled = cfg.soliloquy_enabled;
         s.battery_icon_enabled = cfg.battery_icon_enabled;
         s.toast_overlay_enabled = cfg.toast_overlay_enabled;
@@ -144,6 +145,14 @@ void apply_flags_locked(void)
         if (cfg.led_enabled && !led_was) {
             /* Re-enable: next avatar tick pushes the ring immediately. */
             s.led_force_refresh = true;
+        }
+        /* Config-change trace (quiet: only when the LED settings actually
+         * moved). Lets a device operator confirm the runtime brightness /
+         * master-switch values the ring is being driven from. */
+        if (cfg.led_enabled != led_was || peak_old != s.led_peak) {
+            ESP_LOGI(TAG, "led cfg: enabled=%d brightness=%d peak=%u",
+                     (int)cfg.led_enabled, (int)cfg.led_brightness,
+                     (unsigned)s.led_peak);
         }
     }
 }
