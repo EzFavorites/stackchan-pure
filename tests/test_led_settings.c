@@ -94,6 +94,35 @@ static void test_led_565(void)
     check((white & 0x1F) == 0x1F, "blue 5 bits");
     check(led_rgb_to_565(0, 0, 0) == 0, "black == 0");
 }
+/* End-to-end steady-ring invariant, mirroring the avatar task's chain:
+ * palette -> breath envelope (at its peak, mid-cycle) -> per-channel scale
+ * -> RGB565 pack. A usable brightness percentage must yield a NON-zero
+ * 565 frame; otherwise the ring is dark no matter how correctly the PY32
+ * is driven. 35% is the owner's reported value; 40% is the default; 0% must
+ * stay dark. Guards against a future regression that silently computes a
+ * black steady frame (e.g. a zeroed led_peak or a broken breath envelope). */
+static uint16_t steady_frame_for_pct(uint8_t pct)
+{
+    uint32_t base = led_palette_for("happy");
+    uint8_t r8 = (uint8_t)((base >> 16) & 0xFF);
+    uint8_t g8 = (uint8_t)((base >> 8) & 0xFF);
+    uint8_t b8 = (uint8_t)(base & 0xFF);
+    uint8_t peak = led_peak_from_percent(pct);
+    uint8_t br = led_breath_channel(peak, LED_BREATH_CYCLE_MS / 2); /* mid-cycle == peak */
+    return led_rgb_to_565(led_scale_channel(r8, br),
+                          led_scale_channel(g8, br),
+                          led_scale_channel(b8, br));
+}
+
+static void test_led_steady_frame(void)
+{
+    check(steady_frame_for_pct(35) != 0, "35% -> non-zero steady frame (owner case)");
+    check(steady_frame_for_pct(40) != 0, "40% default -> non-zero steady frame");
+    check(steady_frame_for_pct(0) == 0, "0% -> dark steady frame");
+    /* Monotone: a brighter setting never yields a darker (less-populated)
+     * frame's red component. */
+    check(steady_frame_for_pct(100) >= steady_frame_for_pct(35), "brighter -> brighter frame");
+}
 
 /* --- Settings RON round-trip -------------------------------------- */
 
@@ -186,6 +215,7 @@ int main(void)
     test_led_breath();
     test_led_palette();
     test_led_565();
+    test_led_steady_frame();
     test_defaults();
     test_servo_default_off_and_explicit_on();
     test_roundtrip();
