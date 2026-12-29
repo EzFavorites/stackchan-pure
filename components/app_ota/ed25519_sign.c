@@ -1,5 +1,19 @@
 #include "ed25519_internal.h"
 
+/* Cooperative scheduler point: one FreeRTOS tick so the IDLE1 task-WDT
+ * (and the priority-3 input/mdns channels) keep beating during the
+ * multi-second CPU-bound Ed25519 verify. vTaskDelay(1) is called only
+ * between SHA-512 block runs, never from a cache-off region. Host tests
+ * define SC_OTA_HOST_NO_FREERTOS and provide their own counter stub. */
+#ifndef SC_OTA_HOST_NO_FREERTOS
+#include <freertos/FreeRTOS.h>
+#include <freertos/task.h>
+void sc_ota_yield(void)
+{
+    vTaskDelay(pdMS_TO_TICKS(1));
+}
+#endif
+
 /* TweetNaCl SHA-512 / Ed25519 signing + verify half. */
 
 static u64 R(u64 x,int c) { return (x >> c) | (x << (64 - c)); }
@@ -340,6 +354,13 @@ typedef struct {
   u64 buf_len;
   u64 total;
 } sc_sha512_ctx;
+/* Hash 64 KiB of message per scheduler point: crypto_hashblocks() carries
+ * its digest state in the output buffer, so a block-aligned chunked run
+ * is bit-identical to the one-shot run while bounding the longest
+ * no-yield window (~90 ms at 2.4 MB) well under the 4 s IDF task-WDT and
+ * the supervisor's 2 s stale-window threshold. 64 KiB is a multiple of the
+ * 128-byte SHA-512 block, so chunk boundaries always align. */
+#define SC_OTA_YIELD_EVERY 65536u
 
 static void sc_sha512_init(sc_sha512_ctx *c)
 {
@@ -367,8 +388,17 @@ static void sc_sha512_update(sc_sha512_ctx *c, const u8 *d, u64 len)
   }
   if (len >= 128) {
     u64 full = len & ~(u64)127;
-    crypto_hashblocks(c->h, d, full);
-    d += full;
+    u64 left = full;
+    while (left >= SC_OTA_YIELD_EVERY) {
+      crypto_hashblocks(c->h, d, SC_OTA_YIELD_EVERY);
+      d += SC_OTA_YIELD_EVERY;
+      left -= SC_OTA_YIELD_EVERY;
+      sc_ota_yield();
+    }
+    if (left > 0) {
+      crypto_hashblocks(c->h, d, left);
+      d += left;
+    }
     len -= full;
   }
   for (i = 0; i < len; ++i) c->buf[c->buf_len + i] = d[i];

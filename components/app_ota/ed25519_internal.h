@@ -12,6 +12,13 @@ typedef long long i64;
 typedef i64 gf[16];
 
 extern void randombytes(u8 *,u64);
+/* Cooperative scheduler point for CPU-bound crypto. The device build
+ * implements this as one FreeRTOS tick; host tests use a counter so the
+ * chunked-hash path is provably exercised. Calling it between two SHA-512
+ * block runs is safe: crypto_hashblocks() carries its state in the output
+ * buffer, so splitting a block-aligned run into pieces yields the same
+ * digest. A no-op implementation is valid for a scheduler-less target. */
+extern void sc_ota_yield(void);
 
 static const u8
   _0[16],
