@@ -163,10 +163,9 @@ Rust 的完整功能面还缺 3 大类：
 
 ---
 
-## 6. 实现状态快照（P3a 完成 / P3b 进行中）
+## 6. 实现状态快照（截至 0ca41f2，2026-12-29 设备验收轮完成）
 
-> 上面的 ❌/🟡 是立项时的基线，不代表当前进度。下面是当前 `firmware-c` 的实际状态（截至最近一次构建）。
-> 2026-12-24 起暂无验收环境：本轮及后续版本的设备端验证统一延后；每个版本单独提交以便回退排查。
+> 上面的 ❌/🟡 是立项时的基线，不代表当前进度。下面是当前 `firmware-c` 的实际状态（截至 HEAD `0ca41f2`，2026-12-29 设备验收轮已把大部分 P3c 语音 + 相机 + auth + LED/LCD + 舵机 + 传感器 + OTA 端到端验证为 ✅；见 §6.3b）。
 
 ### 6.1 已完成并设备端验收
 
@@ -889,11 +888,13 @@ provisioning commit（2026-12-24，主机端构建验证完成，待设备验证
   sleep-wake；anchor raw 修复无 dash；位姿记录 1.6° / 56.57°。
 - 传感器 / 遥测数值：`/sensors` IMU≈1g、ambient、audio_rms、touch；
   `/task` stale=[]；`/health`；`/crash` 清。
+- `battery.voltage_mv`：AXP ADC 读取实测 4091–4204 mV（1 mV/LSB、REG 0x34/0x35、
+  失败返回 null），非旧“always null”。
 - flash 分区分块写验证：5 块 23 s、version 匹配、无 merged.bin；log live 不复位。
 - 设备 / 工具：stackchan-pure 产物名、auth token 重设、curl 口径等。
 
 **⏳ 待验证（仍未做 / 缺条件）**
-- BLE / BluFi / desktop（**当前构建因内存门槛被 skip**）。
+- BLE / BluFi / desktop（BLE 已初始化，无 skipped ble；端到端发现/配对/BluFi/desktop 待验）。
 - ESP-NOW（需第二设备）。
 - `/factory-reset` 真擦除。
 - 按键 / 触摸 / IR。
@@ -906,7 +907,7 @@ provisioning commit（2026-12-24，主机端构建验证完成，待设备验证
 - tracker 真实场景精度。
 - 舵机 >30° 物理 anchor。
 - camera follow 动头。
-- `battery.voltage_mv`（AXP ADC 已接：1 mV/LSB、REG 0x34/0x35、失败返回 null；待设备实测）。
+- `battery.voltage_mv` 端到端数值核对（已实测 4091–4204 mV；长期稳定性 / 低电量曲线待验）。
 - log boot 高 uptime。
 - web 自动化测试（手工 Orca 浏览器已验）。
 - 屏幕朝相机位姿已移走需手摆。

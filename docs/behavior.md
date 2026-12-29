@@ -45,6 +45,16 @@ enough to warrant its own page (e.g. audio debug, sidecar), the
 | `wake_word_model` | string | empty | **reboot** | Packed `wn9` model directory. Empty (default) selects `wn9_hiesp` ("Hi, ESP"); the other packed model is `wn9_xiaotexiaote_tts2`. ≤ 32 bytes of `[A-Za-z0-9_]`. |
 | `persona_name` | string | empty | live | Persona slug advertised to the sidecar via `X-Persona-Name`. Empty leaves the header off (sidecar default persona). ≤ 64 bytes, no control chars / path separators. |
 
+**LED ring hardware note**: the ring is driven by the PY32 co-processor's
+on-chip WS2812 engine on expander **pin 13** (the WS2812 data line). The pin
+must be configured output + pull-up + push-pull, the LED count fixed via
+`setLedCount(12)` (`REG_LED_CFG` bits 0–5), then a 200 ms settle and a clear
+to a known-dark start — without this the data line stays in its reset
+input / high-impedance mode and the ring stays dark even though every I2C
+write succeeds. Each refresh clears bit 6 (`REG_LED_CFG`) and re-sets it to
+guarantee a clean 0→1 latch edge (`bsp_py32_set_leds`). `led_brightness`
+is clamped to 0–100 and the percent→peak conversion saturates (no overflow).
+
 Reboot semantics: every field marked **live** takes effect on the
 next render frame (`PUT /settings` immediately signals the relevant
 task). Fields marked **reboot** are read once at task spawn and need

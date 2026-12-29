@@ -133,7 +133,7 @@ semantics. It is `null` only while the bus is down (fail-safe: settings
 unreadable at boot) or before the first successful read. `head_pose` is
 the commanded pose. `battery.voltage_mv` is the sensor hub's live battery
 voltage in millivolts from the AXP2101 VBAT ADC (14-bit, 1 mV/LSB,
-REG 0x34/0x35) and is `null` only when the read fails, the PMIC is not
+REG 0x34/0x35; measured 4091–4204 mV) and is `null` only when the read fails, the PMIC is not
 initialised, or the reading falls outside a plausible 2500-4400 mV
 window (fail-safe: a dead bus or a missing cell never reports garbage).
 `battery.percent` is the quantised percentage, `null` when the ADC has
@@ -148,33 +148,33 @@ exchange counter — it increments on every round-trip, so a repeated
 byte-identical outcome still registers as a snapshot change (and an
 SSE push) instead of being deduplicated away.
 
-`GET /state/stream` opens a Server-Sent Events stream. The server
-emits an initial event on connect, then one event per change. Idle
-connections receive `: heartbeat` SSE comment lines every 15 s so
-proxies and NAT idle timers don't close the connection.
+`GET /state/stream` opens a Server-Sent Events stream. The firmware
+implementation is **one-shot**: it sends `retry: 1500` plus a single
+`data: {state}` snapshot, then closes the response. Returning promptly
+keeps `httpd_thread` free for the control routes while the dashboard is
+open; the dashboard therefore polls `GET /state` rather than holding an
+`EventSource` (a server-side close fires `EventSource.onerror` even on a
+normal close, which the old UI misread as "link down").
 
 ```
 $ curl -N http://stackchan.local/state/stream
+retry: 1500
+
 data: {"emotion":"Neutral", ...}
-
-data: {"emotion":"Happy", ...}
-
-: heartbeat
 
 ```
 
-Producer-side throttling caps events at ~10 Hz even when the
-underlying render loop ticks at 30 Hz.
-
-The HTTP layer accepts on a pool of worker tasks, so a long-lived
-SSE stream doesn't block other requests on the same port.
+The one-shot SSE matches the single-task `httpd_thread` design: no
+long-lived subscriber holds a worker, so the control routes are never
+starved by a stream. `GET /state/ws` is the only long-lived stream and
+is capped at `WS_MAX_TASKS` concurrent connections.
 
 `GET /state/ws` opens an RFC 6455 WebSocket carrying the same
 snapshot payload as `/state/stream`, framed as text frames
-instead of `data:` lines. Operators choose whichever transport
-their dashboard library speaks; both subscribe to the same
-publisher so payloads are bit-identical. A 15 s ping frame keeps
-proxies and NAT idle timers from closing the connection.
+instead of `data:` lines. The firmware spawns one `ws_state` task per
+connection (stack to PSRAM, capped at `WS_MAX_TASKS`) and pushes the
+current snapshot every 500 ms; the fresh frame doubles as the keepalive,
+so no separate ping frame is needed. Concurrent connections are capped.
 
 ```
 $ wscat -c ws://stackchan.local/state/ws
@@ -183,8 +183,8 @@ $ wscat -c ws://stackchan.local/state/ws
 ```
 
 Only server→client traffic is implemented today — the firmware
-accepts the handshake, sends the initial snapshot, then pushes
-text frames whenever the snapshot changes. Client-sent frames
+accepts the handshake, sends the initial snapshot, then pushes a fresh
+text frame every 500 ms regardless of change. Client-sent frames
 are ignored; binary frames, fragmentation, and per-frame
 masking are out of scope for this v1.
 
@@ -378,7 +378,10 @@ $ curl -X POST http://stackchan.local/camera/mode \
 |---------|------|----------|------------------------------------------------------|
 | enabled | bool | yes      | `true` = LCD shows camera preview, `false` = avatar. |
 
-Display-only — tracking still runs in either mode. Ephemeral (no
+Display-only — camera tracking runs only while the bot is awake
+**and** `behavior.camera_follow_enabled` is on (`tracking = follow &&
+awake`), independent of preview mode; a preview while asleep blits the
+LCD but does not run the tracker or drive the head/gaze. Ephemeral (no
 SD writeback); a power-cycle returns to avatar. Mirrored on the
 BLE view service (`8a1c0041-…`).
 
@@ -588,10 +591,8 @@ trial boot, answers `200`, and reboots about 200 ms later.
 
 Signing happens on the host with `tools/ota_image.py` (Python 3 stdlib
 + the `openssl` CLI with Ed25519). The payload is the built application
-image — `build/stackchan_c.bin` in this tree (the project/product is
-being renamed, so after that lands the same artifact is
-`build/stackchan-pure.bin`; pass whatever `./build.sh build` produced).
-The private key never enters the repo.
+image — `build/stackchan-pure.bin` in this tree (pass whatever
+`./build.sh build` produced). The private key never enters the repo.
 
 ```sh
 # One-time: dev keypair. Private key stays at ~/.config/stackchan/ota.key (0600).
@@ -602,7 +603,7 @@ python3 tools/ota_image.py pubkey ~/.config/stackchan/ota.key
 #   CONFIG_APP_OTA_PUBLIC_KEY="<hex>"   (then: rm sdkconfig && ./build.sh build)
 
 # Sign the current app image and self-verify it end to end:
-python3 tools/ota_image.py sign ~/.config/stackchan/ota.key build/stackchan_c.bin ota.scfw
+python3 tools/ota_image.py sign ~/.config/stackchan/ota.key build/stackchan-pure.bin ota.scfw
 python3 tools/ota_image.py verify <pubkey_hex> ota.scfw
 ```
 
@@ -663,10 +664,12 @@ just a hint.
 ## Dashboard
 
 `GET /` returns a self-contained HTML page embedded in the firmware
-binary via `include_bytes!`. Vanilla DOM + `EventSource` + `fetch`,
-no framework, no external CDN. The dashboard:
+binary via `include_bytes!` (built from `web/` — SolidJS + Vite
+single-file bundle, not the Rust `dashboard.html`). Vanilla DOM +
+`fetch`, no framework, no external CDN. The dashboard:
 
-- Subscribes to `/state/stream` for live state.
+- Polls `GET /state` once per second for live state (one-shot SSE
+  semantics; no held `EventSource`).
 - Has a button per emotion (POST `/emotion` with a 30 s hold).
 - Renders pan/tilt sliders that POST `/look-at` on release.
 - Volume slider (POST `/volume` with a 250 ms client-side debounce
@@ -730,11 +733,13 @@ $ curl -X PUT http://stackchan.local/settings \
 $ # reboot the device — Wi-Fi keeps the boot config until restart
 ```
 
-The dashboard at `GET /` reads the configured token from
-`localStorage` and prompts the operator on its first `401` from an
-always-auth route. The typed value is persisted to the device on
-`PUT /settings` *and* to `localStorage`, so a freshly configured
-browser keeps writing without re-prompting until the device reboots.
+The dashboard at `GET /` holds the token in `localStorage` and, on the
+first `401` from an always-auth route, shows an in-app `AuthDialog`
+(replacing the old `window.prompt`) that stores the typed token and
+retries the request once. `ConnStatus` derives an auth-readiness row
+(`off` / `ready` / `token needed`) from `GET /settings`'s `auth.token`
+field plus the browser's stored token. A freshly configured browser
+keeps writing without re-prompting until the device reboots.
 
 ## Security
 
@@ -769,16 +774,11 @@ The HTTP layer spawns a fixed pool of worker tasks
 (`HTTP_WORKER_COUNT` in
 [`net/http.rs`](https://github.com/andymai/stackchan-kai/tree/main/crates/stackchan-firmware/src/net/http.rs)).
 Each worker holds its own rx/tx buffers and accepts one connection
-at a time. SSE subscribers occupy a worker for the lifetime of the
-stream; ordinary GET / POST / PUT requests free the worker on
-response close.
-
-`SSE_MAX_SUBSCRIBERS` in
-[`net/snapshot.rs`](https://github.com/andymai/stackchan-kai/tree/main/crates/stackchan-firmware/src/net/snapshot.rs)
-caps the concurrent SSE consumers. An SSE connection that arrives
-when no subscriber slot is free gets `503 stream slots exhausted`
-back. The two constants are coupled — bumping concurrency requires
-raising both.
+at a time. The C firmware serves `/state/stream` from the same
+single-task `httpd_thread` and returns immediately, so no worker is
+held by a stream; `/state/ws` is capped at `WS_MAX_TASKS` concurrent
+connections (each its own task), and ordinary GET / POST / PUT requests
+free the worker on response close.
 
 ## Related
 

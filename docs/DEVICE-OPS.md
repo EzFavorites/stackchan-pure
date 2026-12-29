@@ -155,8 +155,8 @@ curl -s -X POST http://$DEVICE_IP/behavior \
 
 1. 构建：`./build.sh build`（确认 `build/config/sdkconfig.h` 里
    `CONFIG_APP_OTA_PUBLIC_KEY` 非空，否则设备 503）。
-2. 签名当前镜像：`python3 tools/ota_image.py sign ~/.config/stackchan/ota.key build/stackchan_c.bin /tmp/ota-test.scfw`
-   （payload 是当前工程产物；工程改名后为 `build/stackchan-pure.bin`）。
+2. 签名当前镜像：`python3 tools/ota_image.py sign ~/.config/stackchan/ota.key build/stackchan-pure.bin /tmp/ota-test.scfw`
+   （payload 是当前工程产物 `build/stackchan-pure.bin`）。
 3. 推送：`curl -X POST -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/octet-stream' --data-binary @/tmp/ota-test.scfw http://$DEVICE_IP/firmware/update` →
    200，设备 ~200 ms 后重启进 trial；`GET /health` 的 `ota_slot`/`ota_image` 应显示 trial 槽位，
    60 s 窗口无 panic 后变 `confirmed`。
