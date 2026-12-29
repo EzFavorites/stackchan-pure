@@ -211,7 +211,9 @@ static void schedule_restart(void)
         }
     }
     esp_timer_stop(s_timer);
-    esp_timer_start_once(s_timer, 200 * 1000);
+    if (esp_timer_start_once(s_timer, 200 * 1000) != ESP_OK) {
+        esp_restart();
+    }
 }
 
 esp_err_t h_restart(httpd_req_t *req)
@@ -341,7 +343,11 @@ esp_err_t h_firmware_update(httpd_req_t *req)
     free(body);
     if (res == APP_OTA_OK) {
         ESP_LOGI(TAG, "http: OTA flush succeeded — soft-resetting in 200 ms to boot the new image");
-        web_ota_end();
+        /* s_ota_in_flight deliberately stays claimed until the reboot (and
+         * schedule_restart guarantees the reboot happens): a second upload
+         * that is still in flight when the first flashes must be answered
+         * 409, not allowed to re-flash the armed slot behind the trial
+         * arm. The flag dies with the 200 ms reset anyway. */
         esp_err_t err = web_send_text_status(req, "200 OK", "ota verified + flashed; rebooting\n");
         schedule_restart();
         return err;
