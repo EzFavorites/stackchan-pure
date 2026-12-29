@@ -391,29 +391,73 @@ static int base64_val(uint8_t c)
     return -1;
 }
 
+/* Decode the base64 contents of a top-level string field straight into
+ * dst, without an intermediate copy. The old implementation buffered the
+ * whole field in char tmp[STACKCHAN_DESKTOP_MAX_LINE] (8192 B) on the
+ * stack; stackchan_desktop_parse_inbound then needed an 8432 B frame and
+ * nus_on_rx (which holds a 9072 B stackchan_desktop_inbound_t) ran on the
+ * NimBLE host task whose stack is only 4096 B (CONFIG_BT_NIMBLE_HOST_TASK_
+ * STACK_SIZE). Any NUS write post-pairing overflowed deterministically.
+ * Streaming keeps the whole RX path under ~1 KB so it fits the host task. */
 static int json_field_base64(const char *s, size_t len, const char *name,
                              uint8_t *dst, size_t cap, size_t *out_len)
 {
-    char tmp[STACKCHAN_DESKTOP_MAX_LINE];
-    if (json_field_str(s, len, name, tmp, sizeof(tmp)) != 0) return -1;
-    size_t slen = strlen(tmp);
-    size_t i = 0, n = 0;
-    uint32_t acc = 0;
-    int bits = 0;
-    while (i < slen && n < cap) {
-        uint8_t c = (uint8_t)tmp[i++];
-        if (c == '=' || c == '\n' || c == '\r') continue;
-        int v = base64_val(c);
-        if (v < 0) return -1;
-        acc = (acc << 6) | (uint32_t)v;
-        bits += 6;
-        if (bits >= 8) {
-            bits -= 8;
-            dst[n++] = (uint8_t)((acc >> bits) & 0xFF);
+    json_scanner_t sc = { s, len, 0 };
+    if (json_expect(&sc, '{') != 0) return -1;
+    json_skip_ws(&sc);
+    if (sc.pos < sc.len && sc.s[sc.pos] == '}') return -1;
+    char key[STACKCHAN_DESKTOP_MAX_FIELD];
+    for (;;) {
+        json_scanner_t k = sc;
+        if (json_copy_string(&k, key, sizeof(key)) != 0) return -1;
+        sc = k;
+        if (json_expect(&sc, ':') != 0) return -1;
+        if (strcmp(key, name) == 0) {
+            json_skip_ws(&sc);
+            if (sc.pos >= sc.len || sc.s[sc.pos] != '"') return -1;
+            ++sc.pos;
+            size_t n = 0, slen = 0;
+            uint32_t acc = 0;
+            int bits = 0;
+            for (;;) {
+                if (sc.pos >= sc.len) return -1; /* unterminated string */
+                char c = sc.s[sc.pos++];
+                if (c == '"') break;
+                if (c == '\\') {
+                    if (sc.pos >= sc.len) return -1;
+                    char e = sc.s[sc.pos++];
+                    switch (e) {
+                    case 'n': c = '\n'; break;
+                    case 't': c = '\t'; break;
+                    case 'r': c = '\r'; break;
+                    case 'b': c = '\b'; break;
+                    case 'f': c = '\f'; break;
+                    case 'u': c = '?'; sc.pos += 3; break; /* best-effort */
+                    default:  c = e; break;
+                    }
+                }
+                if (++slen > STACKCHAN_DESKTOP_MAX_LINE - 2) return -1;
+                if (c == '=' || c == '\n' || c == '\r') continue;
+                int v = base64_val((uint8_t)c);
+                if (v < 0) return -1;
+                acc = (acc << 6) | (uint32_t)v;
+                bits += 6;
+                if (bits >= 8) {
+                    bits -= 8;
+                    if (n >= cap) return -1;
+                    dst[n++] = (uint8_t)((acc >> bits) & 0xFF);
+                }
+            }
+            *out_len = n;
+            return 0;
         }
+        if (json_skip_value(&sc) != 0) return -1;
+        json_skip_ws(&sc);
+        if (sc.pos >= sc.len) return -1;
+        if (sc.s[sc.pos] == '}') return -1;
+        if (sc.s[sc.pos] != ',') return -1;
+        ++sc.pos;
     }
-    *out_len = n;
-    return 0;
 }
 /* ------------------------------------------------------------------ */
 

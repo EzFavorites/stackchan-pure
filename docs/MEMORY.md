@@ -101,6 +101,8 @@ ESP32-S3 只有 512 KiB 内部 SRAM（部分被 cache/外设/ROM 占用）。实
 
 **实测**（2026-12-29）：`0ca41f2` 设备轮实测 `mem[ble]: internal=89 KiB`（≥56 门槛，BLE 起，不再 skip）/ `mem[boot complete]: internal=36 KiB`；`c1f556e` 设备轮（BLE+desktop 全开）实测 `mem[ble]: internal=88 KiB`（`spiram=6688 KiB`）/ `mem[boot complete]: internal=49 KiB`（`spiram=6647 KiB`，`/tmp/testharness/out/boot-c1f556e.log` ≈254/≈275 行），与上段推算（≈88.5 / ≈49.5）一致。
 
+**BLE 栈溢出修复**（2026-12-29，`BLEBatteryFix`）：`ble_battery` 2048 → **4096 B**（仍 PSRAM，fallback INTERNAL；仍 `tskNO_AFFINITY`，priority 3）。2048 B 在通知链（`ble_gatts_notify_custom → ble_att_tx → ble_l2cap_send → esp_vhci_host_send_packet`，静态帧 ≈760 B）下确定性溢出（`CorePanic`，SP `0x3c3af520` 在 PSRAM）；4096 B 与 NimBLE host 任务（`CONFIG_BT_NIMBLE_HOST_TASK_STACK_SIZE=4096`）跑同一链路的实测深度一致，2× 头。同时修 `nus_on_rx` 的 **8.4 KiB 栈帧**：`stackchan_desktop_inbound_t` 局部（含 `cmd.chunk[8192]`）改 `EXT_RAM_BSS_ATTR` 单缓冲（仅 `desktop_ctrl::inbound_cb` 同步 `memcpy` 到堆后释放，无重入）；`json_field_base64` 的 `char tmp[8192]` 改为流式直解到 `out->cmd.chunk`，`stackchan_desktop_parse_inbound` 帧 **8432 → 1264 B**。二者原在 4096 B host 栈上确定性溢出（任何配对后 NUS 写），修后 host RX 路径 ≤1.7 KB。**内部 DRAM 增量 = 0**（PSRAM），`.ext_ram.bss` +9072 B（`s_inbound`，PSRAM 余量充足）。
+
 ### 5.2 BT/MSYS 归属核实结论（map 实证，2026-12-24 build）
 
 当前 `sdkconfig` 为 `CONFIG_BT_NIMBLE_MEM_ALLOC_MODE_EXTERNAL=y`。`build/stackchan-pure.map` 逐行统计 `esp-idf/bt/*`（`libbt.a` + `libbtdm_app.a`）最终落位：
