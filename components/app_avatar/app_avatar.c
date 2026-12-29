@@ -140,7 +140,7 @@ void apply_flags_locked(void)
         s.led_enabled = cfg.led_enabled;
         /* peak = round(pct * 255 / 100); default 40 -> 102 (legacy
          * LED_BRIGHTNESS_PEAK). */
-        s.led_peak = (uint8_t)((uint32_t)cfg.led_brightness * 255u + 50u) / 100u;
+        s.led_peak = led_peak_from_percent((uint8_t)cfg.led_brightness);
         if (cfg.led_enabled && !led_was) {
             /* Re-enable: next avatar tick pushes the ring immediately. */
             s.led_force_refresh = true;

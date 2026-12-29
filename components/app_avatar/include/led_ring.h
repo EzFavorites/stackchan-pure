@@ -23,6 +23,10 @@ uint32_t led_palette_for(const char *e);
 /// RGB888 -> RGB565 in big-endian wire order (bsp_py32_set_leds payload).
 uint16_t led_rgb_to_565(uint8_t r, uint8_t g, uint8_t b);
 
+/// Runtime peak brightness from a 0..100 percent setting. Clamps `pct` to
+/// 0..100 and rounds: round(pct * 255 / 100). `pct=40` -> 102 (legacy
+/// LED_BRIGHTNESS_PEAK), `pct=100` -> 255, `pct=0` -> 0.
+uint8_t led_peak_from_percent(uint8_t pct);
 /// Scale one 0..255 channel against the brightness envelope `mul`.
 uint8_t led_scale_channel(uint8_t ch, uint8_t mul);
 

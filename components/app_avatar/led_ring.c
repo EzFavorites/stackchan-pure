@@ -37,6 +37,12 @@ uint16_t led_rgb_to_565(uint8_t r, uint8_t g, uint8_t b)
                      ((b & 0xF8) >> 3));
 }
 
+/* Runtime peak from a 0..100 percent setting; clamps and rounds. */
+uint8_t led_peak_from_percent(uint8_t pct)
+{
+    if (pct > 100u) pct = 100u;
+    return (uint8_t)(((uint32_t)pct * 255u + 50u) / 100u);
+}
 /* Scale one 0..255 channel against `mul` (the brightness envelope). */
 uint8_t led_scale_channel(uint8_t ch, uint8_t mul)
 {

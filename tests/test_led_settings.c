@@ -39,6 +39,21 @@ size_t strlcpy(char *dst, const char *src, size_t siz)
 
 /* --- LED math ---------------------------------------------------- */
 
+static void test_led_peak_from_percent(void)
+{
+    check(led_peak_from_percent(0) == 0, "pct 0 -> 0");
+    check(led_peak_from_percent(35) == 89, "pct 35 -> 89");
+    check(led_peak_from_percent(40) == 102, "pct 40 -> 102 (legacy peak)");
+    check(led_peak_from_percent(100) == 255, "pct 100 -> 255");
+    /* Clamp >100 (config overflow) to 100. */
+    check(led_peak_from_percent(101) == 255, "pct 101 clamps to 255");
+    check(led_peak_from_percent(255) == 255, "pct 255 clamps to 255");
+    /* Boundaries: round-half-up neighbours of the rounding threshold. */
+    check(led_peak_from_percent(1) == 3, "pct 1 -> 3");
+    check(led_peak_from_percent(2) == 5, "pct 2 -> 5");
+    check(led_peak_from_percent(99) == 252, "pct 99 -> 252");
+}
+
 static void test_led_peak_scale(void)
 {
     /* round(40 * 255 / 100) == 102 — the legacy LED_BRIGHTNESS_PEAK. */
@@ -166,6 +181,7 @@ static void test_clamp(void)
 
 int main(void)
 {
+    test_led_peak_from_percent();
     test_led_peak_scale();
     test_led_breath();
     test_led_palette();
