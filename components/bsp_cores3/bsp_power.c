@@ -22,6 +22,18 @@ static const char *TAG = "bsp/power";
 
 static i2c_master_dev_handle_t s_axp2101;
 static i2c_master_dev_handle_t s_aw9523;
+/* True once AXP2101 + AW9523 + AW88298 have all been brought up. Gates
+ * bsp_power_ready() so a retry after a failed bring-up is possible without
+ * re-running a partial or double-added sequence. */
+static bool s_power_ok;
+
+/* AXP2101 bring-up is the first I2C user at boot; a slave that is still
+ * settling or that held the bus from an interrupted transaction can NACK
+ * the first access (IDF returns ESP_ERR_INVALID_STATE after the 100 ms
+ * timeout). Recover the bus (9-pulse clear + FSM reset) and retry a few
+ * times with a short delay instead of permanently degrading the rails. */
+#define PMIC_INIT_ATTEMPTS 5
+#define PMIC_RETRY_DELAY_MS 50
 
 /* AXP2101 VBAT ADC: 14-bit reading split over REG 0x34[5:0]/0x35[7:0],
  * 1 mV/LSB (datasheet §6.10). */
@@ -52,11 +64,18 @@ static esp_err_t reg_read(i2c_master_dev_handle_t dev, uint8_t reg, uint8_t *val
     return i2c_master_transmit_receive(dev, &reg, 1, value, 1, pdMS_TO_TICKS(100));
 }
 
-/* AXP2101 power rails — must happen before the codec is enabled. */
+/* AXP2101 power rails — must happen before the codec is enabled.
+ * Retried by bsp_power_init() with bus recovery; this function adds the
+ * device exactly once per successful bring-up. If AXP already came up on an
+ * earlier attempt (but a later step failed), the handle is reused rather
+ * than re-added (i2c_master_bus_add_device would double-add and leak). */
 static esp_err_t pmic_init(void)
 {
-    esp_err_t err = add_device(BSP_AXP2101_ADDR, &s_axp2101);
-    if (err != ESP_OK) return err;
+    esp_err_t err = ESP_OK;
+    if (s_axp2101 == NULL) {
+        err = add_device(BSP_AXP2101_ADDR, &s_axp2101);
+        if (err != ESP_OK) return err;
+    }
 
     uint8_t data = 0;
     if ((err = reg_read(s_axp2101, 0x90, &data)) != ESP_OK) return err;
@@ -73,12 +92,43 @@ static esp_err_t pmic_init(void)
     return ESP_OK;
 }
 
-/* AW9523 IO expander: P0_2 drives the AW88298 hardware reset (active low). */
+/* Remove a partially-initialised device handle so a retry does not leak or
+ * double-add on the same bus. A failed add_device leaves *out untouched;
+ * a failed first reg access leaves a valid handle that must be removed. */
+static void remove_device(i2c_master_dev_handle_t *dev)
+{
+    if (dev != NULL && *dev != NULL) {
+        i2c_master_bus_rm_device(*dev);
+        *dev = NULL;
+    }
+}
+
+/* Try the full AXP2101 bring-up once. On failure, recover the bus (clear a
+ * slave that may be holding SDA/SCL after an interrupted transaction) and
+ * return the error so the caller can retry after a short delay. */
+static esp_err_t pmic_init_once(void)
+{
+    esp_err_t err = pmic_init();
+    if (err == ESP_OK) return ESP_OK;
+
+    ESP_LOGW(TAG, "AXP2101 access failed: %s; recovering I2C bus",
+             esp_err_to_name(err));
+    remove_device(&s_axp2101);
+    (void)bsp_i2c_recover_bus();
+    return err;
+}
+
+/* AW9523 IO expander: P0_2 drives the AW88298 hardware reset (active low).
+ * Reuses the handle when a later step (amp reset) failed on a prior attempt
+ * so a retry does not double-add. */
 static esp_err_t aw9523_init(void)
 {
-    esp_err_t err = add_device(BSP_AW9523_ADDR, &s_aw9523);
-    if (err != ESP_OK) return err;
-    vTaskDelay(pdMS_TO_TICKS(50));
+    esp_err_t err = ESP_OK;
+    if (s_aw9523 == NULL) {
+        err = add_device(BSP_AW9523_ADDR, &s_aw9523);
+        if (err != ESP_OK) return err;
+        vTaskDelay(pdMS_TO_TICKS(50));
+    }
 
     static const struct { uint8_t reg; uint8_t val; } seq[] = {
         {0x02, 0b00000111}, /* P0 */
@@ -203,17 +253,38 @@ esp_err_t bsp_power_read_battery_voltage_mv(uint16_t *out_mv)
 
 esp_err_t bsp_power_init(void)
 {
-    /* Non-fatal bring-up: a missing PMIC/expander must leave the control
-     * plane reachable instead of aborting the boot. */
-    esp_err_t err = pmic_init();
+    if (s_power_ok) return ESP_OK;
+
+    /* AXP2101 is the first I2C transaction of boot. A slave that is still
+     * powering up, or one that held the bus across an interrupted transfer
+     * (NACK / 100 ms timeout -> ESP_ERR_INVALID_STATE), can fail the first
+     * access. Recover the bus (9-pulse clear + STOP + FSM reset) and retry
+     * with a short delay; the rails must be up before AW9523/AW88298 or
+     * the codec is enabled. */
+    esp_err_t err = ESP_FAIL;
+    for (int attempt = 1; attempt <= PMIC_INIT_ATTEMPTS; ++attempt) {
+        err = pmic_init_once();
+        if (err == ESP_OK) break;
+        if (attempt < PMIC_INIT_ATTEMPTS) {
+            ESP_LOGW(TAG, "AXP2101 init attempt %d/%d failed: %s; retrying in %u ms",
+                     attempt, PMIC_INIT_ATTEMPTS, esp_err_to_name(err),
+                     PMIC_RETRY_DELAY_MS);
+            vTaskDelay(pdMS_TO_TICKS(PMIC_RETRY_DELAY_MS));
+        }
+    }
     if (err != ESP_OK) {
-        ESP_LOGW(TAG, "AXP2101 init failed: %s (audio/display power may be degraded)",
-                 esp_err_to_name(err));
+        /* Non-fatal: a genuinely missing/faulty PMIC must leave the control
+         * plane reachable (HTTP/rescue, fail-safe servo rail down) instead
+         * of aborting boot or hanging on the retry loop. */
+        ESP_LOGW(TAG, "AXP2101 init failed after %d attempt(s): %s "
+                      "(audio/display power may be degraded)",
+                 PMIC_INIT_ATTEMPTS, esp_err_to_name(err));
         return err;
     }
     err = aw9523_init();
     if (err != ESP_OK) {
         ESP_LOGW(TAG, "AW9523 init failed: %s", esp_err_to_name(err));
+        remove_device(&s_aw9523);
         return err;
     }
     err = bsp_audio_reset_amp();
@@ -221,7 +292,14 @@ esp_err_t bsp_power_init(void)
         ESP_LOGW(TAG, "AW88298 reset failed: %s", esp_err_to_name(err));
         return err;
     }
+    s_power_ok = true;
+    ESP_LOGI(TAG, "power rails ready (AXP2101 + AW9523 + AW88298)");
     return ESP_OK;
+}
+
+bool bsp_power_ready(void)
+{
+    return s_power_ok;
 }
 
 /* ------------------------------------------------------------------ */

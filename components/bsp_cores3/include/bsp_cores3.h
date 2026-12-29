@@ -94,12 +94,22 @@ extern "C" {
 /* I2C                                                                 */
 /* ------------------------------------------------------------------ */
 esp_err_t bsp_i2c_init(void);
+/// Clear a stuck I2C bus (FSM reset + 9 SCL pulses + STOP) so a slave that
+/// is holding SDA/SCL after an interrupted transaction releases the bus.
+/// Returns ESP_OK when the bus was reset. Call before retrying a failed
+/// transaction (boot-time only: does not take the bus lock).
+esp_err_t bsp_i2c_recover_bus(void);
 i2c_master_bus_handle_t bsp_i2c_bus(void);
 
 /* ------------------------------------------------------------------ */
 /* Power / expander                                                    */
 /* ------------------------------------------------------------------ */
 esp_err_t bsp_power_init(void);
+
+/// True once bsp_power_init() has completed AXP2101 + AW9523 + AW88298.
+/// A caller that hit a failed bring-up can retry bsp_power_init() before
+/// a dependent step (SD mount / settings read) without double-adding.
+bool bsp_power_ready(void);
 
 /// Pulse AW88298 hardware reset via AW9523 P0_2 (low 10ms / high 50ms).
 esp_err_t bsp_audio_reset_amp(void);

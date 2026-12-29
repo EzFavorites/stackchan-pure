@@ -323,27 +323,21 @@ esp_err_t app_settings_apply_audio(void)
     return err;
 }
 
-esp_err_t app_settings_init(void)
+/* Read /sd/STACKCHAN.RON into the cached config. Retries a transient SD
+ * mount failure a few times (a genuinely-absent card fails every attempt and
+ * falls through to the boot fail-safe). Returns ESP_OK when loaded. */
+static esp_err_t settings_read_into_cache(void)
 {
-    if (s_lock != NULL) return ESP_OK;
-    s_lock = xSemaphoreCreateMutex();
-    if (s_lock == NULL) return ESP_ERR_NO_MEM;
-
-    settings_defaults(&s_cfg);
     char *text = calloc(1, RON_BUF_SIZE);
     if (text == NULL) return ESP_ERR_NO_MEM;
 
-    /* A transient SD mount/read failure at boot must not permanently disable
-     * the head: retry the read a few times before declaring the settings
-     * unreadable. A mounted-but-missing config file returns ESP_ERR_NOT_FOUND
-     * and breaks immediately (no point retrying); only the mount failure
-     * retries. */
     esp_err_t rerr = ESP_FAIL;
     int attempts = 0;
     for (int attempt = 0; attempt < SETTINGS_READ_RETRIES; ++attempt) {
         rerr = bsp_sd_read_text(BSP_SD_CONFIG_PATH, text, RON_BUF_SIZE, NULL);
         if (rerr == ESP_OK) break;
         attempts = attempt + 1;
+        /* A mounted-but-missing config file is permanent: no point retrying. */
         if (rerr == ESP_ERR_NOT_FOUND) break;
         if (attempt + 1 < SETTINGS_READ_RETRIES) {
             vTaskDelay(pdMS_TO_TICKS(SETTINGS_RETRY_DELAY_MS));
@@ -360,7 +354,32 @@ esp_err_t app_settings_init(void)
         s_loaded = false;
     }
     free(text);
+    return rerr;
+}
+
+esp_err_t app_settings_init(void)
+{
+    if (s_lock != NULL) return ESP_OK;
+    s_lock = xSemaphoreCreateMutex();
+    if (s_lock == NULL) return ESP_ERR_NO_MEM;
+
+    settings_defaults(&s_cfg);
+    /* Always leave a usable cached config (defaults if the card is cold or
+     * absent): a boot must not hard-fail on an unreadable RON. The read
+     * outcome is reflected in app_settings_loaded() / the internal warning. */
+    settings_read_into_cache();
     return ESP_OK;
+}
+
+esp_err_t app_settings_reload(void)
+{
+    if (s_lock == NULL) return ESP_ERR_INVALID_STATE;
+    if (s_loaded) return ESP_OK;  /* already have a confirmed persisted config */
+    esp_err_t err = settings_read_into_cache();
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "late settings reload failed: %s", esp_err_to_name(err));
+    }
+    return err;
 }
 
 bool app_settings_loaded(void)
