@@ -139,6 +139,13 @@ static stackchan_desktop_framer_t s_framer EXT_RAM_BSS_ATTR;
 static uint8_t s_line_pool[8][STACKCHAN_DESKTOP_MAX_LINE] EXT_RAM_BSS_ATTR;
 static uint8_t *s_line_ptrs[8];
 static bool s_framer_ready;
+/* Parsed inbound line, reused across frames. The NUS RX callback runs on
+ * the NimBLE host task (CONFIG_BT_NIMBLE_HOST_TASK_STACK_SIZE = 4096);
+ * a 9072 B stackchan_desktop_inbound_t local overflows it (SP 0x3c3af520
+ * in PSRAM, CorePanic). The only registered callback (desktop_ctrl's
+ * inbound_cb) memcpy's to heap synchronously, so a single PSRAM buffer
+ * is safe: it is fully consumed before the next line is parsed. */
+static stackchan_desktop_inbound_t s_inbound EXT_RAM_BSS_ATTR;
 
 /* Current avatar snapshot values we expose. */
 static volatile int s_camera_mode;
@@ -210,9 +217,9 @@ static void nus_on_rx(const uint8_t *data, uint16_t len)
                                               s_line_ptrs, 8,
                                               STACKCHAN_DESKTOP_MAX_LINE);
     for (size_t i = 0; i < n; ++i) {
-        stackchan_desktop_inbound_t in;
         int r = stackchan_desktop_parse_inbound(s_line_pool[i],
-                                                strlen((char *)s_line_pool[i]), &in);
+                                                strlen((char *)s_line_pool[i]),
+                                                &s_inbound);
         if (r != STACKCHAN_DESKTOP_OK) {
             ESP_LOGW(TAG, "desktop line parse err: %d", r);
             continue;
@@ -220,12 +227,13 @@ static void nus_on_rx(const uint8_t *data, uint16_t len)
         bool handled = false;
         for (int si = 0; si < DESKTOP_INBOUND_SUBS; ++si) {
             if (s_desktop_cb[si] != NULL) {
-                s_desktop_cb[si](&in);
+                s_desktop_cb[si](&s_inbound);
                 handled = true;
             }
         }
         if (!handled) {
-            ESP_LOGI(TAG, "desktop inbound kind=%d (no handler)", (int)in.kind);
+            ESP_LOGI(TAG, "desktop inbound kind=%d (no handler)",
+                     (int)s_inbound.kind);
         }
     }
 }
@@ -807,12 +815,18 @@ esp_err_t app_ble_init(void)
     /* Stack to PSRAM (fallback INTERNAL): battery_notify only reads the
      * AXP2101 VBAT ADC via app_sensors (I2C) and notifies over GATT — no
      * SPI-flash write, so no flash-cache-off conflict (docs/MEMORY.md
-     * §5.0). Frees 2 KiB of internal DRAM for the boot-complete floor. */
+     * §5.0). The notify chain (ble_gatts_notify_custom → ble_att_tx →
+     * ble_l2cap_send → esp_vhci_host_send_packet) needs ~760 B of static
+     * frames but >2 KiB at runtime (Xtensa windowed register spills,
+     * ESP_LOG, ISR nesting): 2048 B overflowed (CorePanic, SP in PSRAM);
+     * 4096 B matches the NimBLE host task's proven depth for the same
+     * chain (CONFIG_BT_NIMBLE_HOST_TASK_STACK_SIZE = 4096) and still
+     * frees 4 KiB of internal DRAM for the boot-complete floor. */
     if (xTaskCreatePinnedToCoreWithCaps(battery_notify_task, "ble_battery",
-                                        2048, NULL, 3, NULL, tskNO_AFFINITY,
+                                        4096, NULL, 3, NULL, tskNO_AFFINITY,
                                         MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) != pdPASS) {
         if (xTaskCreatePinnedToCoreWithCaps(battery_notify_task, "ble_battery",
-                                            2048, NULL, 3, NULL, tskNO_AFFINITY,
+                                            4096, NULL, 3, NULL, tskNO_AFFINITY,
                                             MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT) != pdPASS) {
             ESP_LOGW(TAG, "battery_notify task create failed");
         }
