@@ -35,7 +35,7 @@ Rust 的完整功能面还缺 3 大类：
 | 路由 | Rust 语义 | C 现状 | 计划 |
 |---|---|---|---|
 | `GET /` | 内嵌 dashboard | ✅ | — |
-| `GET /health` | `{uptime_ms, version, free_heap, ota_slot, ota_image}` | ❌ | 新增 |
+| `GET /health` | `{uptime_ms, version, free_heap, crash_streak, ota_slot, ota_image}` | ❌ | 新增（`crash_streak` 为 C 侧新增） |
 | `GET /state` | 完整 `AvatarSnapshot`（含 decorator/mood/geometry/last_reply） | ❌（SSE 内硬编码 neutral） | 新增，与 SSE 共用 |
 | `GET /state/stream` | SSE 状态推流 | 🟡 单帧+retry 重连 | 🆕 改为真实快照与变更推送（兼容单帧重连） |
 | `GET /state/ws` | RFC6455 WebSocket 文本帧 | ❌ | 新增（httpd_ws） |
@@ -919,6 +919,13 @@ provisioning commit（2026-12-24，主机端构建验证完成，待设备验证
 ### 6.4 与 Rust 的已知细微差异
 
 - `GET /health` 的 `version` 取 ESP-IDF `esp_app_desc` 版本（当前 `"1"`，Rust 为 crate 版本）。
+- `GET /health` 新增 `crash_streak`（Rust 只在 `/boot/mode` 报）；两端口径一致：panic 钩子计数一次，
+  未经过 panic 钩子的 WDT/brownout/CPU lockup 复位在 boot 时补计一次（有效 panic latch 不重复计），
+  180 s 健康窗口清零；Recovery 进入时保留计数供 `/health`、`/boot/mode` 展示，自动 Recovery
+  60 s 退出回 Normal 前清零（Rust 在进入 Recovery 时即清零）。
+- BLE 自定义服务/特征 UUID 统一为 `8a1c00xx-7b3f-4d52-9c6e-5f5ba1e5cf01`、NUS 为
+  `6e400001/2/3-b5a3-f393-e0a9-e50e24dcca9e`（此前 C 侧字节序写错，见 6.2n 修正）；SM IO 仍为
+  `DISP_YES_NO`（Rust 为 `DisplayOnly`），NUMCMP 自动接受、DISP 由外设生成 6 位码显示。
 - 崩溃复位原因字符串映射：`ESP_RST_UNKNOWN` 首次上电显示 `Unknown`（Rust 为 `ChipPowerOn`）。
 - `POST /factory-reset` 删除列表 = Rust 6 个文件 + C 侧 `RUNTIME.RON/RUNTIME.NEW`。
 - `app_health` 的 audio/audio_tx 通道最小事件数仍为 0（事件驱动，head=25 已对齐 Rust）。

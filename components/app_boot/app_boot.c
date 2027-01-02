@@ -404,17 +404,22 @@ esp_err_t app_boot_init(void)
     esp_reset_reason_t rr = esp_reset_reason();
     s_info.reset_reason = rr;
 
-    /* WDT resets carry no panic snapshot; count them toward the streak so
-     * repeated hangs trip Recovery just like repeated panics do. */
-    if (rr == ESP_RST_TASK_WDT || rr == ESP_RST_INT_WDT || rr == ESP_RST_WDT ||
-        rr == ESP_RST_BROWNOUT) {
+    /* Panic latch validity must be read before it is drained below. A
+     * valid latch means the wrapped panic handler already counted this
+     * crash (app_boot_panic_record); anything else (WDT / brownout /
+     * MWDT stage resets, or a panic that could not reach the wrapper)
+     * is counted here so repeated crashes trip Recovery. */
+    bool magic_ok = rd32(s_latch, CL_OFF_MAGIC) == CL_MAGIC;
+    bool cksum_ok = magic_ok &&
+                    rd32(s_latch, CL_OFF_CKSUM) == latch_checksum(s_latch, CL_OFF_CKSUM);
+    if (app_boot_reset_counts_streak(rr, magic_ok && cksum_ok)) {
         uint32_t streak = 0;
         if (state_valid_raw()) {
             streak = rd32(s_state, BS_OFF_STREAK);
         } else {
             state_zero_raw();
         }
-        if (streak < 255) streak++;
+        streak = app_boot_streak_after_reset(streak, rr, false);
         wr32(s_state, BS_OFF_STREAK, streak);
         state_seal_raw();
     }
@@ -455,17 +460,13 @@ esp_err_t app_boot_init(void)
         auto_recovery = recovery;
     }
     s_recovery_auto = auto_recovery;
-    if (recovery) {
-        /* Recovery is a soft landing: clear the streak so a healthy
-         * recovery boot does not stay pinned there. */
-        app_boot_note_healthy();
-    }
+    /* The streak is kept on Recovery entry so /health and /boot/mode
+     * report why the device landed here; the auto-recovery exit clears
+     * it before restarting into Normal mode (see app_boot_run_recovery). */
     s_info.recovery = recovery;
 
     /* Drain the panic latch before anything else can panic. */
-    bool magic_ok = rd32(s_latch, CL_OFF_MAGIC) == CL_MAGIC;
     if (magic_ok) {
-        bool cksum_ok = rd32(s_latch, CL_OFF_CKSUM) == latch_checksum(s_latch, CL_OFF_CKSUM);
         if (cksum_ok) {
             uint16_t ml = (uint16_t)(s_latch[CL_OFF_MSG_LEN] | ((uint16_t)s_latch[CL_OFF_MSG_LEN + 1] << 8));
             uint16_t fl = (uint16_t)(s_latch[CL_OFF_FILE_LEN] | ((uint16_t)s_latch[CL_OFF_FILE_LEN + 1] << 8));
@@ -633,11 +634,12 @@ void app_boot_run_recovery(void)
         if (s_recovery_auto &&
             (esp_timer_get_time() - started_us) >= (int64_t)APP_BOOT_RECOVERY_RETRY_MS * 1000LL) {
             /* Self-healing exit: an automatic Recovery landing is a
-             * cooldown, not a terminal state. The streak was cleared on
-             * entry, so the next boot comes up in normal mode; if the
-             * fault is deterministic it will land here again after three
-             * more crashes, but the board never stays permanently offline. */
+             * cooldown, not a terminal state. Clear the streak now so the
+             * next boot comes up in normal mode; if the fault is
+             * deterministic it will land here again after three more
+             * crashes, but the board never stays permanently offline. */
             ESP_LOGW(TAG, "recovery: stable cooldown complete — restarting into normal mode");
+            app_boot_note_healthy();
             vTaskDelay(pdMS_TO_TICKS(50));
             esp_restart();
         }

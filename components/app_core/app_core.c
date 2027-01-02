@@ -649,6 +649,7 @@ char *app_core_health_json(void)
                             (double)heap_caps_get_free_size(MALLOC_CAP_INTERNAL));
     cJSON_AddNumberToObject(root, "internal_min_free_bytes",
                             (double)heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL));
+    cJSON_AddNumberToObject(root, "crash_streak", (double)app_boot_crash_streak());
     int ota_slot = app_ota_running_slot();
     if (ota_slot >= 0) cJSON_AddNumberToObject(root, "ota_slot", ota_slot);
     else cJSON_AddNullToObject(root, "ota_slot");
