@@ -163,6 +163,10 @@ curl -s -X POST http://$DEVICE_IP/behavior \
 4. 负例：坏签名 → 403（`APP_OTA_BAD_SIGNATURE`）；坏 magic/长度 → 400（`APP_OTA_BAD_IMAGE`）；
    body > 12 + 4MiB + 64 → 413；OTA 未开启的 build → 503。
 5. 回滚验证：新镜像在 60 s 内 panic 的话，下次启动回退旧槽（`ota_image=confirmed` 且槽位不变）。
+   依赖 `CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE=y`（`sdkconfig.defaults`，同时编进
+   bootloader）：设备需先用 `./tools/device.sh flash` 刷入带该选项的 bootloader + app，
+   仅 `POST /firmware/update` 只替换 app 槽。会 panic 的测试镜像见
+   `/tmp/testharness/CRASH-IMAGE-TEST.md`。
 
 `GET /health` 的 `ota_image` / `ota_slot` 字段：`confirmed` / `trial` / `unknown`，槽位 `0` 或 `1`。
 

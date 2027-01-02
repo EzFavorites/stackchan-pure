@@ -102,28 +102,46 @@ void app_ota_check_boot_image(bool crashed_last_boot)
         return;
     }
 
-    bool trial = (s_ota_rtc.magic == OTA_RTC_MAGIC &&
-                  s_ota_rtc.state == 2 &&
-                  s_ota_rtc.trial_slot == (uint8_t)s_running_slot);
+    bool rtc_trial = (s_ota_rtc.magic == OTA_RTC_MAGIC &&
+                      s_ota_rtc.state == 2 &&
+                      s_ota_rtc.trial_slot == (uint8_t)s_running_slot);
+    /* Bootloader-side trial state: with CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE
+     * esp_ota_set_boot_partition writes ESP_OTA_IMG_NEW and the bootloader
+     * promotes it to PENDING_VERIFY on the first boot (and marks it ABORTED
+     * on the next boot if the app never confirmed). */
+    esp_ota_img_states_t idf_state = ESP_OTA_IMG_UNDEFINED;
+    bool idf_trial = run != NULL &&
+                     esp_ota_get_state_partition(run, &idf_state) == ESP_OK &&
+                     (idf_state == ESP_OTA_IMG_NEW ||
+                      idf_state == ESP_OTA_IMG_PENDING_VERIFY);
+    bool trial = rtc_trial || idf_trial;
     if (trial) {
         if (crashed_last_boot) {
             ESP_LOGE(TAG, "ota: update panicked during its trial; rolling back");
-            const esp_partition_t *prev = esp_partition_find_first(
-                ESP_PARTITION_TYPE_APP,
-                (esp_partition_subtype_t)(ESP_PARTITION_SUBTYPE_APP_OTA_MIN + s_ota_rtc.prev_slot),
-                NULL);
-            uint8_t prev_slot = s_ota_rtc.prev_slot;
-            s_ota_rtc.magic = 0;
-            s_ota_rtc.state = 0;
-            if (prev != NULL && prev_slot != (uint8_t)s_running_slot) {
-                esp_err_t err = esp_ota_set_boot_partition(prev);
-                if (err == ESP_OK) {
-                    esp_restart();
+            if (rtc_trial) {
+                const esp_partition_t *prev = esp_partition_find_first(
+                    ESP_PARTITION_TYPE_APP,
+                    (esp_partition_subtype_t)(ESP_PARTITION_SUBTYPE_APP_OTA_MIN + s_ota_rtc.prev_slot),
+                    NULL);
+                uint8_t prev_slot = s_ota_rtc.prev_slot;
+                s_ota_rtc.magic = 0;
+                s_ota_rtc.state = 0;
+                if (prev != NULL && prev_slot != (uint8_t)s_running_slot) {
+                    esp_err_t err = esp_ota_set_boot_partition(prev);
+                    if (err == ESP_OK) {
+                        esp_restart();
+                    }
+                    ESP_LOGE(TAG, "ota: rollback failed (%s); staying on this image",
+                             esp_err_to_name(err));
+                } else {
+                    ESP_LOGE(TAG, "ota: rollback failed (previous slot missing); staying on this image");
                 }
+            } else {
+                /* No RTC trial record (cold boot): let IDF mark this slot
+                 * invalid and reboot into the other slot. */
+                esp_err_t err = esp_ota_mark_app_invalid_rollback_and_reboot();
                 ESP_LOGE(TAG, "ota: rollback failed (%s); staying on this image",
                          esp_err_to_name(err));
-            } else {
-                ESP_LOGE(TAG, "ota: rollback failed (previous slot missing); staying on this image");
             }
         }
         s_image = APP_OTA_IMG_TRIAL;
@@ -136,7 +154,13 @@ void app_ota_check_boot_image(bool crashed_last_boot)
     }
     s_ota_rtc.state = 1;
     s_image = APP_OTA_IMG_CONFIRMED;
-    ESP_LOGI(TAG, "ota: running slot %d (confirmed)", s_running_slot);
+    /* Confirm in otadata as well: a bootloader rollback (or a trial boot
+     * whose RTC mark was lost) lands on a slot whose otadata entry is still
+     * PENDING_VERIFY; without this the bootloader marks that slot ABORTED on
+     * the next reset. No-op when the entry is already VALID. */
+    esp_err_t cerr = esp_ota_mark_app_valid_cancel_rollback();
+    ESP_LOGI(TAG, "ota: running slot %d (confirmed)%s", s_running_slot,
+             cerr == ESP_OK ? "" : " (otadata confirm failed)");
 }
 
 static void trial_confirm_task(void *arg)
@@ -147,9 +171,10 @@ static void trial_confirm_task(void *arg)
         s_ota_rtc.state = 1;
     }
     s_image = APP_OTA_IMG_CONFIRMED;
-    /* IDF rollback is disabled in this build, so this may return
-     * ESP_ERR_NOT_SUPPORTED; the RTC mark above is authoritative. */
-    (void)esp_ota_mark_app_valid_cancel_rollback();
+    esp_err_t err = esp_ota_mark_app_valid_cancel_rollback();
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "ota: otadata confirm failed: %s", esp_err_to_name(err));
+    }
     ESP_LOGI(TAG, "ota: trial passed; running slot marked valid");
     vTaskDelete(NULL);
 }

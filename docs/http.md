@@ -635,13 +635,18 @@ curl -fsS -X POST -H "Authorization: Bearer $STACKCHAN_TOKEN" \
      --data-binary @ota.scfw http://stackchan.local/firmware/update
 ```
 
-After the reboot the new image runs as a trial. If it panics within
-60 seconds, the next boot marks its slot invalid and resets, and the
-bootloader falls back to the previous slot. Once the window passes
-without a panic, the slot is marked valid. `GET /health` reports the
-running slot as `ota_slot` (`0` or `1`) and the trial state as
-`ota_image` (`trial`, `confirmed`, or `unknown`). A hang that never
-panics isn't rolled back; reflash over USB.
+After the reboot the new image runs as a trial. `CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE=y`
+(`sdkconfig.defaults`) makes the bootloader mark the freshly written slot
+`ESP_OTA_IMG_NEW` / `PENDING_VERIFY`; if the app panics within 60 seconds the
+bootloader marks that slot `ABORTED` on the next reset and boots the previous
+valid slot (the app also keeps an RTC trial record and asks the bootloader to
+switch back explicitly). Once the window passes without a panic, the slot is
+confirmed in otadata (`esp_ota_mark_app_valid_cancel_rollback`). `GET /health`
+reports the running slot as `ota_slot` (`0` or `1`) and the trial state as
+`ota_image` (`trial`, `confirmed`, or `unknown`). A hang that never panics
+isn't rolled back; reflash over USB. Rollback is a bootloader option, so a
+device must be flashed with a bootloader built with rollback enabled (a
+`POST /firmware/update` only rewrites the app slot).
 
 A device only accepts images signed by the key its running firmware
 was built with, so the firmware you push must have been built with
