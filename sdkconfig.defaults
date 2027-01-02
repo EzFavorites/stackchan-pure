@@ -81,6 +81,14 @@ CONFIG_LWIP_SNTP_MAX_SERVERS=4
 # and pairs with the RWDT hardware reset backstop.
 CONFIG_ESP_PANIC_HANDLER_IRAM=y
 
+# App rollback (also compiled into the bootloader): an OTA-written slot
+# starts as ESP_OTA_IMG_NEW / PENDING_VERIFY, and a slot whose app never
+# confirms is marked ABORTED on the next reset so the bootloader boots the
+# previous valid slot. Without it a crashing OTA image is booted forever
+# and esp_ota_mark_app_valid_cancel_rollback() returns ESP_ERR_NOT_SUPPORTED.
+# Reflashing the bootloader is required for the change to take effect.
+CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE=y
+
 # ESP-SR WakeNet: model partition + the two models the C port ships
 # (the Rust firmware referenced wn9_hiesp / wn9_xiaotexiaote_tts2; the C
 # firmware loads the same registry via the upstream srmodels.bin packaging).
