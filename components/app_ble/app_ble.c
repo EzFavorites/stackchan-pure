@@ -4,17 +4,21 @@
  * NimBLE host API (IDF 5.5.4). No Rust — the GATT surface matches the
  * Rust contract so the phone/desktop clients stay zero-change.
  *
- * Services beyond the auto-built GAP:
- *   DIS 0x180A (mfr/model/fw), Battery 0x180F, Stack-chan emotion
- *   8a1c0001, Audio 8a1c0020 (volume+mute), Avatar control 8a1c0030
- *   (emotion/look/reset/speak), View 8a1c0040 (camera_mode/capture),
- *   Provisioning 8a1c0010 (SSID/PSK), BluFi 0xFFFF, Nordic UART
- *   6e400001 (desktop NUS RX/TX).
+ * Services beyond the auto-built GAP (custom UUIDs share the
+ * 8a1c00xx-7b3f-4d52-9c6e-5f5ba1e5cf01 base, chars 8a1c00xx-... too):
+ *   DIS 0x180A (mfr/model/fw), Battery 0x180F, Stack-chan
+ *   8a1c0001 (emotion), Audio 8a1c0020 (volume+mute), Avatar control
+ *   8a1c0030 (emotion/look/reset/speak), View 8a1c0040
+ *   (camera_mode/capture), Provisioning 8a1c0010 (SSID/PSK),
+ *   BluFi 0xFFFF, Nordic UART 6e400001 (desktop NUS RX/TX).
  *
  * Control writes require an encrypted+authenticated link; unauth
- * writes are rejected. Passkey events latch into the avatar overlay.
+ * writes are rejected. Passkey events latch into the avatar overlay;
+ * the Security Manager IO is injected from gap_event (NUMCMP is
+ * auto-accepted, DISP gets a generated 6-digit passkey).
  */
 #include "app_ble.h"
+#include "app_ble_uuids.h"
 #include "app_wifi.h"
 #include "bsp_sd.h"
 
@@ -22,9 +26,12 @@
 
 #include <esp_log.h>
 #include <esp_coexist.h>
+#include <esp_random.h>
 #include <host/ble_gap.h>
 #include <host/ble_gatt.h>
 #include <host/ble_hs.h>
+#include <host/ble_sm.h>
+#include <host/ble_store.h>
 #include <host/ble_uuid.h>
 #include <host/util/util.h>
 #include <os/os.h>
@@ -52,54 +59,50 @@ static const char *TAG = "app/ble";
  * while leaving the WiFi time slice far more room.  A/B knob. */
 #define BLE_ADV_ITVL_MS 500
 
-/* ---- UUID bases (128-bit, little-endian byte order) ---- */
+/* ---- UUIDs ---- */
 
-#define SC_BLE_UUID128_INIT(name, b15,b14,b13,b12,b11,b10,b9,b8,b7,b6,b5,b4,b3,b2,b1,b0) \
+/* NimBLE stores a 128-bit UUID in wire order (value[0] = last textual
+ * byte); the byte lists live in app_ble_uuids.h so the host test can
+ * verify them against the textual UUIDs in the Rust reference. */
+#define SC_BLE_UUID128_INIT(name, ...) \
     static const ble_uuid128_t name = {                                        \
         .u = {.type = BLE_UUID_TYPE_128},                                       \
-        .value = { b15,b14,b13,b12,b11,b10,b9,b8,b7,b6,b5,b4,b3,b2,b1,b0 },      \
+        .value = { __VA_ARGS__ },                                               \
     }
 
 /* 8a1c0001-7b3f-4d52-9c6e-5f5ba1e5cf01 */
-SC_BLE_UUID128_INIT(UUID_STACKCHAN, 0x01,0xcf,0xe5,0xa1,0x5b,0x5f,0x6c,0x9e,
-                 0x52,0x4d,0x3f,0x7b,0x01,0x00,0x1c,0x8a);
+SC_BLE_UUID128_INIT(UUID_STACKCHAN, SC_BLE_SVC_STACKCHAN_BYTES);
 /* 8a1c0010-7b3f-4d52-9c6e-5f5ba1e5cf01 */
-SC_BLE_UUID128_INIT(UUID_PROV, 0x01,0xcf,0xe5,0xa1,0x5b,0x5f,0x6c,0x9e,
-                0x52,0x4d,0x3f,0x7b,0x10,0x00,0x1c,0x8a);
-/* 8a1c0020-... */
-SC_BLE_UUID128_INIT(UUID_AUDIO, 0x01,0xcf,0xe5,0xa1,0x5b,0x5f,0x6c,0x9e,
-                0x52,0x4d,0x3f,0x7b,0x20,0x00,0x1c,0x8a);
-/* 8a1c0030-... */
-SC_BLE_UUID128_INIT(UUID_AVATAR, 0x01,0xcf,0xe5,0xa1,0x5b,0x5f,0x6c,0x9e,
-                0x52,0x4d,0x3f,0x7b,0x30,0x00,0x1c,0x8a);
-/* 8a1c0040-... */
-SC_BLE_UUID128_INIT(UUID_VIEW, 0x01,0xcf,0xe5,0xa1,0x5b,0x5f,0x6c,0x9e,
-                0x52,0x4d,0x3f,0x7b,0x40,0x00,0x1c,0x8a);
+SC_BLE_UUID128_INIT(UUID_PROV, SC_BLE_SVC_PROV_BYTES);
+/* 8a1c0020-7b3f-4d52-9c6e-5f5ba1e5cf01 */
+SC_BLE_UUID128_INIT(UUID_AUDIO, SC_BLE_SVC_AUDIO_BYTES);
+/* 8a1c0030-7b3f-4d52-9c6e-5f5ba1e5cf01 */
+SC_BLE_UUID128_INIT(UUID_AVATAR, SC_BLE_SVC_AVATAR_BYTES);
+/* 8a1c0040-7b3f-4d52-9c6e-5f5ba1e5cf01 */
+SC_BLE_UUID128_INIT(UUID_VIEW, SC_BLE_SVC_VIEW_BYTES);
 /* 0000ffff-0000-1000-8000-00805f9b34fb (BluFi) */
-SC_BLE_UUID128_INIT(UUID_BLUFI, 0xfb,0x9f,0x5b,0x34,0x80,0x00,0x00,0x80,
-                0x00,0x10,0x00,0x00,0xff,0xff,0x00,0x00);
+SC_BLE_UUID128_INIT(UUID_BLUFI, SC_BLE_SVC_BLUFI_BYTES);
 /* 6e400001-b5a3-f393-e0a9-e50e24dcca9e (Nordic UART) */
-SC_BLE_UUID128_INIT(UUID_NUS, 0x9e,0xca,0xdc,0x24,0x0e,0xe5,0xa9,0xe0,
-                0xf3,0x93,0xa3,0xb5,0x01,0x00,0x00,0x6e);
+SC_BLE_UUID128_INIT(UUID_NUS, SC_BLE_SVC_NUS_BYTES);
 
 #define MY_UUID16_INIT(name, val) \
     static const ble_uuid16_t name = { .u = {.type = BLE_UUID_TYPE_16}, .value = (val) }
 
-MY_UUID16_INIT(CHR_EMOTION, 0x0002);
-MY_UUID16_INIT(CHR_VOLUME, 0x0021);
-MY_UUID16_INIT(CHR_MUTE, 0x0022);
-MY_UUID16_INIT(CHR_EMOTION_CTRL, 0x0031);
-MY_UUID16_INIT(CHR_LOOK, 0x0032);
-MY_UUID16_INIT(CHR_RESET, 0x0033);
-MY_UUID16_INIT(CHR_SPEAK, 0x0034);
-MY_UUID16_INIT(CHR_CAMERA_MODE, 0x0041);
-MY_UUID16_INIT(CHR_CAMERA_CAPTURE, 0x0042);
-MY_UUID16_INIT(CHR_SSID, 0x0011);
-MY_UUID16_INIT(CHR_PSK, 0x0012);
+SC_BLE_UUID128_INIT(CHR_EMOTION, SC_BLE_CHR_EMOTION_BYTES);
+SC_BLE_UUID128_INIT(CHR_VOLUME, SC_BLE_CHR_VOLUME_BYTES);
+SC_BLE_UUID128_INIT(CHR_MUTE, SC_BLE_CHR_MUTE_BYTES);
+SC_BLE_UUID128_INIT(CHR_EMOTION_CTRL, SC_BLE_CHR_EMOTION_CTRL_BYTES);
+SC_BLE_UUID128_INIT(CHR_LOOK, SC_BLE_CHR_LOOK_BYTES);
+SC_BLE_UUID128_INIT(CHR_RESET, SC_BLE_CHR_RESET_BYTES);
+SC_BLE_UUID128_INIT(CHR_SPEAK, SC_BLE_CHR_SPEAK_BYTES);
+SC_BLE_UUID128_INIT(CHR_CAMERA_MODE, SC_BLE_CHR_CAMERA_MODE_BYTES);
+SC_BLE_UUID128_INIT(CHR_CAMERA_CAPTURE, SC_BLE_CHR_CAMERA_CAPTURE_BYTES);
+SC_BLE_UUID128_INIT(CHR_SSID, SC_BLE_CHR_SSID_BYTES);
+SC_BLE_UUID128_INIT(CHR_PSK, SC_BLE_CHR_PSK_BYTES);
+SC_BLE_UUID128_INIT(CHR_NUS_RX, SC_BLE_CHR_NUS_RX_BYTES);
+SC_BLE_UUID128_INIT(CHR_NUS_TX, SC_BLE_CHR_NUS_TX_BYTES);
 MY_UUID16_INIT(CHR_BLUFI_WRITE, 0xFF01);
 MY_UUID16_INIT(CHR_BLUFI_NOTIFY, 0xFF02);
-MY_UUID16_INIT(CHR_NUS_RX, 0x0002);
-MY_UUID16_INIT(CHR_NUS_TX, 0x0003);
 /* Battery service 0x180F (LE, value in host byte order; NimBLE writes
  * the AD-encoded UUID little-endian). Published in the advertising
  * packet so a central (iOS battery widget / desktop) can match the
@@ -483,6 +486,8 @@ static int gap_event(struct ble_gap_event *event, void *arg)
         ESP_LOGI(TAG, "disconnected reason=%d", event->disconnect.reason);
         s_conn_handle = BLE_HS_CONN_HANDLE_NONE;
         s_authenticated = false;
+        s_passkey = 0;
+        app_ble_set_passkey(0);
         restart_advertise();
         break;
     case BLE_GAP_EVENT_CONN_UPDATE:
@@ -501,23 +506,70 @@ static int gap_event(struct ble_gap_event *event, void *arg)
         break;
     case BLE_GAP_EVENT_ENC_CHANGE:
         s_authenticated = is_secured(event->enc_change.conn_handle);
+        /* Encryption (re)established or pairing failed: the on-screen
+         * passkey is stale either way. */
+        s_passkey = 0;
+        app_ble_set_passkey(0);
         ESP_LOGI(TAG, "enc_change status=%d secured=%d",
                  event->enc_change.status, (int)s_authenticated);
         break;
-    case BLE_GAP_EVENT_PASSKEY_ACTION:
-        if (event->passkey.params.action == BLE_SM_IOACT_DISP) {
-            /* The host displays the passkey; we just surface it to the
-             * LCD overlay via a synthetic 6-digit value. For a
-             * DISP_YES_NO peripheral the code is generated by the
-             * stack; we read it back on the next NUMCMP confirm. */
-            ESP_LOGI(TAG, "passkey display requested");
-        } else if (event->passkey.params.action == BLE_SM_IOACT_NUMCMP) {
+    case BLE_GAP_EVENT_PASSKEY_ACTION: {
+        /* NimBLE does not answer the Security Manager itself: the
+         * application must call ble_sm_inject_io() with the passkey /
+         * comparison result (ble_sm_inject_io(NULL) dereferences NULL
+         * and panics the host task). */
+        struct ble_sm_io io;
+        memset(&io, 0, sizeof(io));
+        io.action = event->passkey.params.action;
+        int rc;
+        switch (io.action) {
+        case BLE_SM_IOACT_NUMCMP:
             s_passkey = event->passkey.params.numcmp;
             app_ble_set_passkey(s_passkey);
-            ESP_LOGI(TAG, "passkey numcmp %06u", (unsigned)s_passkey);
-            ble_sm_inject_io(event->passkey.conn_handle, NULL);
+            /* No confirm UI is wired; accept so a paired central
+             * (macOS auto-pair) completes. */
+            io.numcmp_accept = 1;
+            rc = ble_sm_inject_io(event->passkey.conn_handle, &io);
+            ESP_LOGI(TAG, "passkey numcmp %06u accept rc=%d",
+                     (unsigned)s_passkey, rc);
+            break;
+        case BLE_SM_IOACT_DISP:
+            /* Central is KeyboardOnly: the peripheral generates and
+             * displays the 6-digit passkey (ble_gap_passkey_params
+             * carries no value for DISP). */
+            s_passkey = esp_random() % 1000000u;
+            app_ble_set_passkey(s_passkey);
+            io.passkey = s_passkey;
+            rc = ble_sm_inject_io(event->passkey.conn_handle, &io);
+            ESP_LOGI(TAG, "passkey display %06u rc=%d",
+                     (unsigned)s_passkey, rc);
+            break;
+        default:
+            ESP_LOGW(TAG, "unhandled passkey action %d", io.action);
+            break;
         }
         break;
+    }
+    case BLE_GAP_EVENT_PARING_COMPLETE:
+        ESP_LOGI(TAG, "pairing complete status=%d",
+                 event->pairing_complete.status);
+        s_passkey = 0;
+        app_ble_set_passkey(0);
+        break;
+    case BLE_GAP_EVENT_REPEAT_PAIRING: {
+        /* A bonded central re-paired (e.g. after its bond was lost).
+         * Drop the stale bond and let the stack retry once; returning
+         * anything else makes NimBLE drop the pairing attempt. */
+        struct ble_gap_conn_desc desc;
+        int rc = ble_gap_conn_find(event->repeat_pairing.conn_handle, &desc);
+        if (rc == 0) {
+            ble_store_util_delete_peer(&desc.peer_id_addr);
+        }
+        s_passkey = 0;
+        app_ble_set_passkey(0);
+        ESP_LOGI(TAG, "repeat pairing: old bond dropped (find rc=%d), retrying", rc);
+        return BLE_GAP_REPEAT_PAIRING_RETRY;
+    }
     default:
         break;
     }
@@ -534,6 +586,11 @@ static bool uuid16_eq(const ble_uuid_t *uuid, uint16_t want)
            ((const ble_uuid16_t *)uuid)->value == want;
 }
 
+static bool uuid128_eq(const ble_uuid_t *uuid, const ble_uuid128_t *want)
+{
+    return uuid->type == BLE_UUID_TYPE_128 && ble_uuid_cmp(uuid, &want->u) == 0;
+}
+
 static void gatts_register(struct ble_gatt_register_ctxt *ctxt, void *arg)
 {
     (void)arg;
@@ -543,31 +600,37 @@ static void gatts_register(struct ble_gatt_register_ctxt *ctxt, void *arg)
     const ble_uuid_t *u = chr->uuid;
 
 #define CAP(var, want) do { \
-        if (uuid16_eq(u, want)) { \
+        if (uuid16_eq(u, (want))) { \
+            var = ctxt->chr.val_handle; \
+        } \
+    } while (0)
+#define CAP128(var, want) do { \
+        if (uuid128_eq(u, &(want))) { \
             var = ctxt->chr.val_handle; \
         } \
     } while (0)
 
-    CAP(s_h_emotion, CHR_EMOTION.value);
+    CAP128(s_h_emotion, CHR_EMOTION);
     CAP(s_h_battery, 0x2A19);
-    CAP(s_h_volume, CHR_VOLUME.value);
-    CAP(s_h_mute, CHR_MUTE.value);
-    CAP(s_h_cam_mode, CHR_CAMERA_MODE.value);
-    CAP(s_h_cam_capture, CHR_CAMERA_CAPTURE.value);
-    CAP(s_h_emotion_ctrl, CHR_EMOTION_CTRL.value);
-    CAP(s_h_look, CHR_LOOK.value);
-    CAP(s_h_reset, CHR_RESET.value);
-    CAP(s_h_speak, CHR_SPEAK.value);
-    CAP(s_h_ssid, CHR_SSID.value);
-    CAP(s_h_psk, CHR_PSK.value);
+    CAP128(s_h_volume, CHR_VOLUME);
+    CAP128(s_h_mute, CHR_MUTE);
+    CAP128(s_h_cam_mode, CHR_CAMERA_MODE);
+    CAP128(s_h_cam_capture, CHR_CAMERA_CAPTURE);
+    CAP128(s_h_emotion_ctrl, CHR_EMOTION_CTRL);
+    CAP128(s_h_look, CHR_LOOK);
+    CAP128(s_h_reset, CHR_RESET);
+    CAP128(s_h_speak, CHR_SPEAK);
+    CAP128(s_h_ssid, CHR_SSID);
+    CAP128(s_h_psk, CHR_PSK);
     CAP(s_h_blufi_write, CHR_BLUFI_WRITE.value);
     CAP(s_h_blufi_notify, CHR_BLUFI_NOTIFY.value);
-    CAP(s_h_nus_rx, CHR_NUS_RX.value);
-    CAP(s_h_nus_tx, CHR_NUS_TX.value);
+    CAP128(s_h_nus_rx, CHR_NUS_RX);
+    CAP128(s_h_nus_tx, CHR_NUS_TX);
     CAP(s_h_dis_mfr, 0x2A29);
     CAP(s_h_dis_model, 0x2A24);
     CAP(s_h_dis_fw, 0x2A26);
 #undef CAP
+#undef CAP128
 }
 
 /* ------------------------------------------------------------------ */
@@ -599,7 +662,7 @@ static const struct ble_gatt_svc_def gatt_svcs[] = {
             { 0 },
         },
     },
-    /* Stack-chan emotion: 8a1c0001, char 0x0002 read + notify. */
+    /* Stack-chan emotion: 8a1c0001, char 8a1c0002 read + notify. */
     {
         .type = BLE_GATT_SVC_TYPE_PRIMARY,
         .uuid = &UUID_STACKCHAN.u,
@@ -609,7 +672,7 @@ static const struct ble_gatt_svc_def gatt_svcs[] = {
             { 0 },
         },
     },
-    /* Audio 8a1c0020: volume + mute, read/write/notify. */
+    /* Audio 8a1c0020: volume 8a1c0021 + mute 8a1c0022, read/write/notify. */
     {
         .type = BLE_GATT_SVC_TYPE_PRIMARY,
         .uuid = &UUID_AUDIO.u,
@@ -621,7 +684,7 @@ static const struct ble_gatt_svc_def gatt_svcs[] = {
             { 0 },
         },
     },
-    /* Avatar control 8a1c0030: write-only emotion/look/reset/speak. */
+    /* Avatar control 8a1c0030: write-only 8a1c0031..34 emotion/look/reset/speak. */
     {
         .type = BLE_GATT_SVC_TYPE_PRIMARY,
         .uuid = &UUID_AVATAR.u,
@@ -637,7 +700,7 @@ static const struct ble_gatt_svc_def gatt_svcs[] = {
             { 0 },
         },
     },
-    /* View 8a1c0040: camera_mode (rw+notify) + camera_capture (w). */
+    /* View 8a1c0040: camera_mode 8a1c0041 (rw+notify) + capture 8a1c0042 (w). */
     {
         .type = BLE_GATT_SVC_TYPE_PRIMARY,
         .uuid = &UUID_VIEW.u,
@@ -649,7 +712,7 @@ static const struct ble_gatt_svc_def gatt_svcs[] = {
             { 0 },
         },
     },
-    /* Provisioning 8a1c0010: SSID (rw) + PSK (w). */
+    /* Provisioning 8a1c0010: SSID 8a1c0011 (rw) + PSK 8a1c0012 (w). */
     {
         .type = BLE_GATT_SVC_TYPE_PRIMARY,
         .uuid = &UUID_PROV.u,
@@ -673,7 +736,7 @@ static const struct ble_gatt_svc_def gatt_svcs[] = {
             { 0 },
         },
     },
-    /* Nordic UART 6e400001: RX (w) + TX (notify). */
+    /* Nordic UART 6e400001: RX 6e400002 (w) + TX 6e400003 (notify). */
     {
         .type = BLE_GATT_SVC_TYPE_PRIMARY,
         .uuid = &UUID_NUS.u,
@@ -728,6 +791,10 @@ static void on_reset(int reason)
 {
     ESP_LOGW(TAG, "host reset: %d", reason);
     s_active = false;
+    s_conn_handle = BLE_HS_CONN_HANDLE_NONE;
+    s_authenticated = false;
+    s_passkey = 0;
+    app_ble_set_passkey(0);
 }
 
 static void ble_host_task(void *param)
@@ -798,6 +865,9 @@ esp_err_t app_ble_init(void)
     ble_hs_cfg.reset_cb = on_reset;
     ble_hs_cfg.sync_cb = on_sync;
     ble_hs_cfg.gatts_register_cb = gatts_register;
+    /* With MAX_CONNECTIONS=1 a full bond store blocks re-pairing unless
+     * the overflow policy runs; bleprph uses the same round-robin util. */
+    ble_hs_cfg.store_status_cb = ble_store_util_status_rr;
     /* Queue the static GATT services before the host task starts so
      * NimBLE registers them in ble_gatts_start() during bring-up. */
     rc = ble_register_services();

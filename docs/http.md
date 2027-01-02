@@ -28,7 +28,7 @@ beats pulling a full HTTP framework into the firmware target.
 | Method | Path             | Description                                         |
 |--------|------------------|-----------------------------------------------------|
 | GET    | `/`              | Operator dashboard (HTML + JS, embedded in firmware) |
-| GET    | `/health`        | Uptime, version, free heap, `internal_free_bytes`, `internal_min_free_bytes`, OTA slot + trial state, display blit stats |
+| GET    | `/health`        | Uptime, version, free heap, `internal_free_bytes`, `internal_min_free_bytes`, `crash_streak` (consecutive crash count of the previous boots, cleared after 180 s healthy), OTA slot + trial state, display blit stats |
 | GET    | `/state`         | Snapshot JSON: emotion, mood, face geometry, head pose, head actual, battery, Wi-Fi, audio, camera mode, last sidecar reply |
 | GET    | `/sensors`       | Live IMU / ambient / audio-RMS / body-touch sample   |
 | GET    | `/sensor-history` | Rolling 60-second window of one-per-second sensor snapshots, oldest first |
@@ -85,29 +85,38 @@ requests a mode; it does not reboot).
 
 The firmware keeps the device reachable after a crash instead of halting:
 
-- On panic, the handler writes the crash latch, increments an RTC-backed
-  `crash_streak`, and soft-resets. `/crash` still reports the snapshot —
-  its `reset_reason` field now records the true hardware cause
+- On panic, the wrapped panic handler (`app_panic.c`) writes the crash
+  latch, increments the RTC-backed `crash_streak`, and soft-resets.
+  Resets that never reach the panic hook (RWDT / brownout / MWDT stage
+  resets, or a panic that could not be latched) are counted at boot;
+  a valid latch is not counted twice. `/crash` still reports the
+  snapshot — its `reset_reason` field records the true hardware cause
   (e.g. `CoreSw`, `CoreMwdt0`) rather than a hardcoded `panic`.
-- A stable 30 s uptime clears the streak (`health_task`), so an isolated
-  crash self-heals. **Three consecutive crashes** within that window
-  make the next boot come up in **Recovery mode**.
+- A stable 180 s uptime clears the streak (supervisor), so an isolated
+  crash self-heals. **Three consecutive counted crashes** make the next
+  boot come up in **Recovery mode**.
 - Recovery mode parks the head (existing sleep gate, torque released),
-  gates off WakeNet, and keeps the full HTTP control plane up — so the
+  gates off WakeNet, and keeps the rescue HTTP server up (port 80 in
+  Recovery, `CONFIG_APP_RESCUE_PORT` = 8081 in Normal) with Wi-Fi — so the
   device is reachable for diagnosis and OTA even if the crash source is
   a UI/sensor subsystem. Wi-Fi credentials are mirrored into RTC RAM on
   every successful SD read and reused if the SD card later fails, so a
   card fault cannot cut off network access.
-- A TIMG0 hardware watchdog (20 s) is armed at boot and fed by
-  `watchdog_task` every 5 s; a wedged executor hard-resets the chip.
-- `GET /boot/mode` reports `{mode, crash_streak, uptime_s}` in **Normal**
-  mode. To force Recovery: `POST /boot/mode {"mode":"recovery"}` (auth
-  required), then `POST /restart`. Recovery mode deliberately does **not**
-  start Wi-Fi or the HTTP workers — its only channel is USB-Serial-JTAG,
-  so the routes below are unreachable there. To return to Normal, reset
-  the device (the crash streak is cleared on Recovery entry, so the next
-  boot is Normal) or reflash. `POST /boot/mode {"mode":"normal"}` must be
-  issued while the device is still in Normal mode, before the restart.
+- The independent RTC hardware watchdog (RWDT, 10 s) is armed at boot and
+  fed every second by the supervisor (and the Recovery loop); a wedged
+  executor hard-resets the chip. The IDF task watchdog is the first-level
+  backstop.
+- `GET /health` (main server and rescue server) reports `crash_streak`,
+  and `GET /boot/mode` reports `{mode, crash_streak}`. The streak is kept
+  on Recovery entry so both surfaces show why the device landed there,
+  and cleared by the automatic Recovery exit before restarting into
+  Normal mode. To force Recovery: `POST /boot/mode {"mode":"recovery"}`
+  (auth required), then `POST /restart`. Recovery serves `/health`,
+  `/boot/mode`, `/tasks`, `/crash` and `/restart` on port 80 and, when
+  entered automatically, retries Normal mode after 60 s. Operator-
+  requested Recovery stays there until reset/restart.
+  `POST /boot/mode {"mode":"normal"}` must be issued while the device is
+  still in Normal mode, before the restart.
 
 ## Live state
 

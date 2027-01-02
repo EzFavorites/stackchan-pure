@@ -55,6 +55,41 @@ uint32_t app_boot_crash_streak(void);
 /// Human-readable reset cause token for CRASH.LOG / logs.
 const char *app_boot_reset_reason_str(esp_reset_reason_t reason);
 
+/// True when a reset with this cause must be counted toward the crash
+/// streak at boot. The wrapped panic handler (`app_panic.c`) already
+/// counts every panic it latches, so a valid panic latch means "already
+/// counted, do not double". Resets that never run the panic hook (RWDT /
+/// brownout / MWDT stage resets, or a panic that could not reach the
+/// wrapper, e.g. flash cache off) leave the latch invalid and are counted
+/// here. Normal operator resets (power-on / software / USB / JTAG) are
+/// never counted.
+static inline bool app_boot_reset_counts_streak(esp_reset_reason_t rr,
+                                                bool panic_latch_valid)
+{
+    if (panic_latch_valid) return false;
+    switch (rr) {
+    case ESP_RST_PANIC:
+    case ESP_RST_TASK_WDT:
+    case ESP_RST_INT_WDT:
+    case ESP_RST_WDT:
+    case ESP_RST_BROWNOUT:
+    case ESP_RST_CPU_LOCKUP:
+        return true;
+    default:
+        return false;
+    }
+}
+
+/// Crash streak for the next boot: `prev` bumped (saturating at 255)
+/// when the reset counts. Pure so the host test can pin the accounting.
+static inline uint32_t app_boot_streak_after_reset(uint32_t prev,
+                                                   esp_reset_reason_t rr,
+                                                   bool panic_latch_valid)
+{
+    if (prev < 255 && app_boot_reset_counts_streak(rr, panic_latch_valid)) prev++;
+    return prev;
+}
+
 /// Clear the crash streak after a healthy window (180 s).
 void app_boot_note_healthy(void);
 

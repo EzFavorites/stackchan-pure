@@ -150,6 +150,21 @@ echo "== led/settings (new behavior controls) =="
     -lm -o "$OUT_DIR/test_led_settings"
 "$OUT_DIR/test_led_settings"
 
+echo "== ble uuids (128-bit wire order vs Rust reference) =="
+"$CC" -std=c11 -O2 -Wall -Wextra \
+    -I"$FIRMWARE_DIR/components/app_ble/include" \
+    "$TESTS_DIR/test_ble_uuids.c" \
+    -o "$OUT_DIR/test_ble_uuids"
+"$OUT_DIR/test_ble_uuids"
+
+echo "== boot crash-streak accounting =="
+"$CC" -std=c11 -O2 -Wall -Wextra \
+    -I"$TESTS_DIR/host_stubs" \
+    -I"$FIRMWARE_DIR/components/app_boot/include" \
+    "$TESTS_DIR/test_boot_streak.c" \
+    -o "$OUT_DIR/test_boot_streak"
+"$OUT_DIR/test_boot_streak"
+
 echo "== core settings gate (B4: app_core_init/apply_settings servo gate) =="
 "$CC" -std=c11 -O2 -Wall -Wextra \
     -I"$TESTS_DIR/host_stubs_core" \

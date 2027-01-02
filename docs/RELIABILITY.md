@@ -89,7 +89,7 @@ app_boot_mark_boot_complete()
 3. 拔掉 AP（或用手机热点模拟断网）→ 设备日志 `net-watch: link lost` → `forcing station restart`；
    热点恢复后 15 s 内自动重连；全程不重启。
 4. 控制台 `wedge <task>`（如 `wedge app_avatar`）→ 2~4 s 内 `task(s) stale [...]` → 受控复位，
-   重启后 `/crash` 可见且 `crash_streak=1`。
+   重启后 `/crash` 可见且 `crash_streak=1`（`/health`、`/boot/mode` 同报）。
 5. `POST /boot/mode` 进入 recovery 后重启 → 80 端口出现救援页（`/health` 显示 `mode=recovery`），WiFi 仍在线；
    自动 recovery 60 s 后自动回 normal。
 6. 在设备上 `POST /firmware/update` 传大文件/慢客户端 → 主站阻塞期间 8081 `/health` 仍 200；
